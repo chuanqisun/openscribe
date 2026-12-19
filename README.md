@@ -2,6 +2,13 @@
 
 Lightweight speech-to-text dictation for Linux (Wayland & X11), powered by **ElevenLabs Scribe v3 Live**.
 
+- Designed for Linux
+- Push to talk or hands-free listening
+- Filter out background speakers
+- System tray integration
+
+## Screenshot
+
 <p>
   <img src="./assets/screenshot.png" alt="OpenScribe interface" width="800" />
 </p>
@@ -22,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/chuanqisun/openscribe/master/script
 
 Re-running the install command updates OpenScribe in place.
 
-*(Optional)* For crisp Wayland fractional scaling with GTK 4 + Libadwaita + WebKit 6.0 on Ubuntu:
+_(Optional)_ For crisp Wayland fractional scaling with GTK 4 + Libadwaita + WebKit 6.0 on Ubuntu:
 
 ```bash
 sudo apt install gir1.2-webkit-6.0
@@ -43,12 +50,12 @@ sudo apt install gir1.2-webkit-6.0
 
 ### Controls
 
-| Action | Default | Indicator Color |
-| :--- | :--- | :--- |
-| **Push-to-Talk** | Hold `Super + V` | Red |
-| **Hands-Free Listening** | Double-tap `Super + V` | Blue |
-| **Stop Hands-Free** | `Escape` | Purple while flushing |
-| **Pause / Resume** | Middle-click tray icon (or **Pause** in UI) | Muted gray mic |
+| Action                   | Default                                     | Indicator Color       |
+| :----------------------- | :------------------------------------------ | :-------------------- |
+| **Push-to-Talk**         | Hold `Super + V`                            | Red                   |
+| **Hands-Free Listening** | Double-tap `Super + V`                      | Blue                  |
+| **Stop Hands-Free**      | `Escape`                                    | Purple while flushing |
+| **Pause / Resume**       | Middle-click tray icon (or **Pause** in UI) | Muted gray mic        |
 
 Shortcuts are configurable directly in the UI. Closing the config window keeps OpenScribe running in the system tray with zero webview memory overhead.
 
@@ -69,3 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/chuanqisun/openscribe/master/script
 ## Development
 
 Looking to hack on OpenScribe, run tests, or read the architecture notes? See [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md) and [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
+
+<p>
+  <img src="./assets/openscribe-art.webp" alt="Robot taking notes" width="800" />
+</p>
