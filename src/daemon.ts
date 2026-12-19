@@ -4,8 +4,9 @@ import { probeAudioBackend } from "./audio/fallbacks.ts";
 import { loadConfig } from "./core/config.ts";
 import { OpenScribeController } from "./core/controller.ts";
 import { latestWords } from "./core/format.ts";
-import { joinPath, pathExists } from "./core/paths.ts";
+import { createLineParser, joinPath, pathExists } from "./core/paths.ts";
 import { SecretStore } from "./core/secrets.ts";
+import { isActiveDictationState } from "./core/types.ts";
 import { InputdClient, resolveInputdSocketPath } from "./input/inputd-client.ts";
 import { ElevenLabsScribeProvider } from "./stt/elevenlabs.ts";
 
@@ -17,7 +18,6 @@ const disableTray = args.has("--no-tray");
 const disableInputd = args.has("--no-inputd");
 const portFlagIdx = argv.indexOf("--port");
 const portOverride = portFlagIdx >= 0 && argv[portFlagIdx + 1] ? Number(argv[portFlagIdx + 1]) : null;
-const utf8Decoder = new TextDecoder();
 
 let webviewProc: ReturnType<typeof Bun.spawn> | null = null;
 let trayProc: ReturnType<typeof Bun.spawn> | null = null;
@@ -25,22 +25,29 @@ let inputdProc: ReturnType<typeof Bun.spawn> | null = null;
 
 async function ensureInputdBinary(): Promise<string | null> {
   const binPath = joinPath(ROOT_DIR, "dist", "openscribe-inputd");
-  if (await Bun.file(binPath).exists()) return binPath;
-
   const srcPath = joinPath(ROOT_DIR, "native", "inputd", "openscribe-inputd.c");
+  const [binStat, srcStat] = await Promise.all([
+    Bun.file(binPath).stat().catch(() => null),
+    Bun.file(srcPath).stat().catch(() => null),
+  ]);
+
+  if (binStat && (!srcStat || binStat.mtimeMs >= srcStat.mtimeMs)) {
+    return binPath;
+  }
+
   const gcc = Bun.which("gcc");
-  if (!gcc || !(await Bun.file(srcPath).exists())) return null;
+  if (!gcc || !srcStat) return binStat ? binPath : null;
 
   console.log("[openscribe] Building native input helper (dist/openscribe-inputd)...");
-  const build = Bun.spawnSync(
-    ["sh", "-c", `mkdir -p "${joinPath(ROOT_DIR, "dist")}" && "${gcc}" -O2 -Wall -Wextra -o "${binPath}" "${srcPath}"`],
-    { stdout: "inherit", stderr: "inherit" },
-  );
-  return build.exitCode === 0 ? binPath : null;
+  const distDir = joinPath(ROOT_DIR, "dist");
+  const build = Bun.spawnSync(["sh", "-c", `mkdir -p "$1" && "$2" -O2 -Wall -Wextra -o "$3" "$4"`, "--", distDir, gcc, binPath, srcPath], {
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  return build.exitCode === 0 ? binPath : binStat ? binPath : null;
 }
 
 async function isUnixSocketReachable(sockPath: string): Promise<boolean> {
-  if (!(await pathExists(sockPath))) return false;
   try {
     const s = await Bun.connect({
       unix: sockPath,
@@ -74,7 +81,12 @@ async function maybeSpawnInputd(socketPath: string): Promise<void> {
     },
   });
 
-  await Bun.sleep(140);
+  // Poll readiness every 10ms (up to 500ms) so boot proceeds as soon as the socket binds.
+  const deadline = performance.now() + 500;
+  while (inputdProc && performance.now() < deadline) {
+    if (await isUnixSocketReachable(socketPath)) return;
+    await Bun.sleep(10);
+  }
 }
 
 async function spawnMiniUi(url: string, activationToken?: string): Promise<void> {
@@ -85,17 +97,12 @@ async function spawnMiniUi(url: string, activationToken?: string): Promise<void>
     return;
   }
 
-  // Auto-guard against WebKitGTK DMA-BUF blank-window bug on proprietary NVIDIA drivers.
   const env: Record<string, string | undefined> = { ...Bun.env };
   if (await pathExists("/proc/driver/nvidia")) {
     env.WEBKIT_DISABLE_DMABUF_RENDERER = "1";
   }
-  if (activationToken) {
-    env.XDG_ACTIVATION_TOKEN = activationToken;
-  }
+  if (activationToken) env.XDG_ACTIVATION_TOKEN = activationToken;
 
-  // webview.gjs is a single-instance Gtk.Application (HANDLES_COMMAND_LINE):
-  // if already open, invoking it again raises & focuses the existing window and exits cleanly.
   const proc = Bun.spawn([gjs, "-m", script, url], {
     env,
     stdout: "inherit",
@@ -104,9 +111,7 @@ async function spawnMiniUi(url: string, activationToken?: string): Promise<void>
       if (webviewProc === proc) webviewProc = null;
     },
   });
-  if (!webviewProc || webviewProc.exitCode !== null) {
-    webviewProc = proc;
-  }
+  if (!webviewProc || webviewProc.exitCode !== null) webviewProc = proc;
 }
 
 async function startTrayHelper(
@@ -116,9 +121,7 @@ async function startTrayHelper(
   const gjs = Bun.which("gjs");
   const script = joinPath(ROOT_DIR, "shell", "tray.gjs");
   const iconDir = joinPath(ROOT_DIR, "assets", "icons");
-  if (!gjs || !(await Bun.file(script).exists())) {
-    return () => {};
-  }
+  if (!gjs || !(await Bun.file(script).exists())) return () => {};
 
   trayProc = Bun.spawn([gjs, "-m", script, iconDir], {
     stdin: "pipe",
@@ -126,65 +129,56 @@ async function startTrayHelper(
     stderr: "inherit",
   });
 
-  const sendTray = (obj: Record<string, unknown>) => {
-    if (!trayProc || trayProc.exitCode !== null) return;
-    try {
-      const stdin = trayProc.stdin as { write(data: string): void } | undefined;
-      stdin?.write(JSON.stringify(obj) + "\n");
-    } catch {}
-  };
-
+  let lastPayload = "";
   const unsub = controller.subscribe((snap) => {
-    const cfg = controller.getConfig();
-    const active =
-      snap.state === "ptt_recording" ||
-      snap.state === "double_tap_wait" ||
-      snap.state === "handsfree_recording" ||
-      snap.state === "committing";
-    // Color-only icon indicates state; text label shows ONLY a 3-word sliding interim preview.
-    const label = cfg.ui.showTrayLabel && active ? latestWords(snap.interimText, 3) : "";
-    sendTray({
+    if (!trayProc || trayProc.exitCode !== null) return;
+    const label =
+      controller.getConfig().ui.showTrayLabel && isActiveDictationState(snap.state)
+        ? latestWords(snap.interimText, 3)
+        : "";
+    const payload = JSON.stringify({
       type: "state",
       state: snap.state,
       paused: snap.paused,
       error: Boolean(snap.lastError),
       label,
     });
+    if (payload === lastPayload) return;
+    lastPayload = payload;
+    try {
+      (trayProc.stdin as { write(data: string): void } | undefined)?.write(payload + "\n");
+    } catch {}
   });
 
   const stdout = trayProc.stdout;
   if (stdout && typeof stdout !== "number") {
+    const parser = createLineParser((line) => {
+      try {
+        const msg = JSON.parse(line) as { action?: string; activationToken?: string };
+        switch (msg.action) {
+          case "open-ui":
+            actions.openUi(msg.activationToken);
+            break;
+          case "toggle-pause":
+            controller.dispatch({ type: "toggle_pause" });
+            break;
+          case "handsfree-toggle":
+            controller.dispatch({ type: "handsfree_toggle" });
+            break;
+          case "quit":
+            actions.quit();
+            break;
+        }
+      } catch {}
+    });
+
     void (async () => {
       const reader = stdout.getReader();
-      let buf = "";
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
-          buf += utf8Decoder.decode(value, { stream: true });
-          let nl: number;
-          while ((nl = buf.indexOf("\n")) !== -1) {
-            const line = buf.slice(0, nl).trim();
-            buf = buf.slice(nl + 1);
-            if (!line) continue;
-            try {
-              const msg = JSON.parse(line) as { action?: string; activationToken?: string };
-              switch (msg.action) {
-                case "open-ui":
-                  actions.openUi(msg.activationToken);
-                  break;
-                case "toggle-pause":
-                  controller.dispatch({ type: "toggle_pause" });
-                  break;
-                case "handsfree-toggle":
-                  controller.dispatch({ type: "handsfree_toggle" });
-                  break;
-                case "quit":
-                  actions.quit();
-                  break;
-              }
-            } catch {}
-          }
+          if (value) parser.push(value);
         }
       } catch {}
     })();
@@ -200,7 +194,6 @@ async function startTrayHelper(
 }
 
 async function main(): Promise<void> {
-  // If ever launched under `bun --hot`, cleanly tear down previous instance first!
   const g = globalThis as { __openscribeCleanup?: () => Promise<void> };
   if (g.__openscribeCleanup) {
     await g.__openscribeCleanup().catch(() => {});
@@ -273,9 +266,7 @@ async function main(): Promise<void> {
     });
   }
 
-  if (openUiOnStart) {
-    await spawnMiniUi(apiServer.url);
-  }
+  if (openUiOnStart) await spawnMiniUi(apiServer.url);
 
   process.on("SIGINT", () => void teardown(true));
   process.on("SIGTERM", () => void teardown(true));

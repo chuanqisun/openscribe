@@ -1,3 +1,4 @@
+import { runCommand } from "../core/paths.ts";
 import type { AudioBackendName, AudioDevice } from "../core/types.ts";
 
 export interface CaptureOptions {
@@ -32,9 +33,7 @@ export function computePcm16Rms(bytes: Uint8Array): number {
     const s = view.getInt16(i * 2, true) / 32768;
     sumSq += s * s;
   }
-  const rms = Math.sqrt(sumSq / sampleCount);
-  // Apply gentle speech curve so normal speaking volume fills ~30-80% of meter.
-  return Math.min(1, Math.pow(rms * 3.2, 0.75));
+  return Math.min(1, Math.pow(Math.sqrt(sumSq / sampleCount) * 3.2, 0.75));
 }
 
 /**
@@ -82,19 +81,63 @@ export class PcmChunker {
   }
 }
 
-export async function commandExists(bin: string): Promise<boolean> {
+/** Spawns a raw S16_LE PCM recorder CLI, re-chunks stdout, and reports unexpected exits. */
+export function spawnRawPcmCapture(args: string[], options: CaptureOptions): AudioCaptureSession {
+  const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
+  const chunker = new PcmChunker(options.sampleRate, options.chunkMs);
+  let stopped = false;
+  let aborted = false;
+
+  const readLoop = (async () => {
+    const reader = proc.stdout.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done || aborted) break;
+        if (value?.byteLength) chunker.push(value, options.onChunk);
+      }
+    } catch (err) {
+      if (!stopped && !aborted) {
+        options.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    } finally {
+      if (!aborted) chunker.flush(options.onChunk);
+      reader.releaseLock();
+    }
+
+    const exitCode = await proc.exited;
+    if (!stopped && !aborted && exitCode !== 0) {
+      const errText = await new Response(proc.stderr).text().catch(() => "");
+      options.onError?.(new Error(`${args[0]} exited unexpectedly (${exitCode}): ${errText.trim()}`));
+    }
+  })();
+
+  return {
+    async stop() {
+      if (stopped || aborted) return;
+      stopped = true;
+      try {
+        proc.kill("SIGTERM");
+      } catch {}
+      await readLoop;
+    },
+    abort() {
+      if (aborted) return;
+      aborted = true;
+      stopped = true;
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+    },
+  };
+}
+
+export function commandExists(bin: string): boolean {
   return Bun.which(bin) !== null;
 }
 
 export async function runTextCommand(cmd: string[]): Promise<string> {
-  const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  if (exitCode !== 0) {
-    throw new Error(`${cmd[0]} exited with ${exitCode}: ${stderr.trim()}`);
-  }
-  return stdout;
+  const res = await runCommand(cmd);
+  if (!res.ok) throw new Error(`${cmd[0]} exited with ${res.code}: ${res.stderr}`);
+  return res.stdout;
 }

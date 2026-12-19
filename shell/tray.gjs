@@ -1,15 +1,7 @@
 #!/usr/bin/env gjs -m
 /**
- * OpenScribe modern pure-D-Bus System Tray helper (Zero GTK3, Zero deprecated libayatana).
- *
- * Implements `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` directly over
- * Session D-Bus via `Gio.DBusExportedObject`:
- *   - Works natively on Ubuntu GNOME 50 (`ubuntu-appindicators@ubuntu.com`),
- *     KDE Plasma 6, Sway/Waybar, Hyprland, and COSMIC.
- *   - Zero deprecation warnings, ~33 MB RSS, auto re-registers if shell restarts.
- *   - Supports SVG icon theme swaps, `XAyatanaLabel` live top-bar status text,
- *     middle-click Pause/Resume (`SecondaryActivate`), and Wayland
- *     `ProvideXdgActivationToken` so opening the Mini UI raises focus cleanly.
+ * OpenScribe pure-D-Bus System Tray helper (Zero GTK3, Zero deprecated libayatana).
+ * Exports `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` over Session D-Bus.
  */
 import Gio from "gi://Gio";
 import GioUnix from "gi://GioUnix";
@@ -17,13 +9,19 @@ import GLib from "gi://GLib";
 
 const iconDir = ARGV[0] || "";
 const loop = new GLib.MainLoop(null, false);
+const decoder = new TextDecoder();
+
+const V_TRUE = new GLib.Variant("b", true);
+const V_FALSE = new GLib.Variant("b", false);
+const V_SEP = new GLib.Variant("s", "separator");
+const V_EMPTY = new GLib.Variant("s", "");
+const ROOT_PROPS = { "children-display": new GLib.Variant("s", "submenu") };
 
 function emit(obj) {
   print(JSON.stringify(obj));
 }
 
-// Intentionally omit `Activate` so single left-click on Ubuntu AppIndicators opens
-// the menu immediately (0 ms delay) without waiting for a double-click timeout.
+// Omit `Activate` so single left-click on Ubuntu AppIndicators opens the menu with 0 ms delay.
 const SNI_XML = `
 <node>
   <interface name="org.kde.StatusNotifierItem">
@@ -44,36 +42,16 @@ const SNI_XML = `
     <property name="AttentionMovieName" type="s" access="read"/>
     <property name="XAyatanaLabel" type="s" access="read"/>
     <property name="XAyatanaLabelGuide" type="s" access="read"/>
-    <method name="ContextMenu">
-      <arg name="x" type="i" direction="in"/>
-      <arg name="y" type="i" direction="in"/>
-    </method>
-    <method name="ProvideXdgActivationToken">
-      <arg name="token" type="s" direction="in"/>
-    </method>
-    <method name="SecondaryActivate">
-      <arg name="x" type="i" direction="in"/>
-      <arg name="y" type="i" direction="in"/>
-    </method>
-    <method name="XAyatanaSecondaryActivate">
-      <arg name="timestamp" type="u" direction="in"/>
-    </method>
-    <method name="Scroll">
-      <arg name="delta" type="i" direction="in"/>
-      <arg name="orientation" type="s" direction="in"/>
-    </method>
+    <method name="ContextMenu"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+    <method name="ProvideXdgActivationToken"><arg name="token" type="s" direction="in"/></method>
+    <method name="SecondaryActivate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+    <method name="XAyatanaSecondaryActivate"><arg name="timestamp" type="u" direction="in"/></method>
+    <method name="Scroll"><arg name="delta" type="i" direction="in"/><arg name="orientation" type="s" direction="in"/></method>
     <signal name="NewTitle"/>
     <signal name="NewIcon"/>
-    <signal name="NewStatus">
-      <arg name="status" type="s"/>
-    </signal>
-    <signal name="NewIconThemePath">
-      <arg name="icon_theme_path" type="s"/>
-    </signal>
-    <signal name="XAyatanaNewLabel">
-      <arg name="label" type="s"/>
-      <arg name="guide" type="s"/>
-    </signal>
+    <signal name="NewStatus"><arg name="status" type="s"/></signal>
+    <signal name="NewIconThemePath"><arg name="icon_theme_path" type="s"/></signal>
+    <signal name="XAyatanaNewLabel"><arg name="label" type="s"/><arg name="guide" type="s"/></signal>
   </interface>
 </node>`;
 
@@ -137,28 +115,22 @@ let currentPaused = false;
 let currentHandsFree = false;
 let menuRevision = 1;
 let lastActivationToken = "";
+let menuItems = [];
 
-function buildMenuItems() {
-  return [
+function rebuildMenuItems() {
+  menuItems = [
     {
       id: 1,
       action: "open-ui",
-      props: {
-        label: new GLib.Variant("s", "Open OpenScribe…"),
-        enabled: new GLib.Variant("b", true),
-        visible: new GLib.Variant("b", true),
-      },
+      props: { label: new GLib.Variant("s", "Open OpenScribe…"), enabled: V_TRUE, visible: V_TRUE },
     },
     {
       id: 2,
       action: "handsfree-toggle",
       props: {
-        label: new GLib.Variant(
-          "s",
-          currentHandsFree ? "Stop Listening (Esc)" : "Start Hands-Free Listening",
-        ),
-        enabled: new GLib.Variant("b", !currentPaused),
-        visible: new GLib.Variant("b", true),
+        label: new GLib.Variant("s", currentHandsFree ? "Stop Listening (Esc)" : "Start Hands-Free Listening"),
+        enabled: currentPaused ? V_FALSE : V_TRUE,
+        visible: V_TRUE,
       },
     },
     {
@@ -166,29 +138,19 @@ function buildMenuItems() {
       action: "toggle-pause",
       props: {
         label: new GLib.Variant("s", currentPaused ? "Resume Dictation" : "Pause Dictation"),
-        enabled: new GLib.Variant("b", true),
-        visible: new GLib.Variant("b", true),
+        enabled: V_TRUE,
+        visible: V_TRUE,
       },
     },
-    {
-      id: 4,
-      action: null,
-      props: {
-        type: new GLib.Variant("s", "separator"),
-        visible: new GLib.Variant("b", true),
-      },
-    },
+    { id: 4, action: null, props: { type: V_SEP, visible: V_TRUE } },
     {
       id: 5,
       action: "quit",
-      props: {
-        label: new GLib.Variant("s", "Quit OpenScribe"),
-        enabled: new GLib.Variant("b", true),
-        visible: new GLib.Variant("b", true),
-      },
+      props: { label: new GLib.Variant("s", "Quit OpenScribe"), enabled: V_TRUE, visible: V_TRUE },
     },
   ];
 }
+rebuildMenuItems();
 
 const sniImpl = {
   get Category() { return "ApplicationStatus"; },
@@ -208,18 +170,11 @@ const sniImpl = {
   get AttentionMovieName() { return ""; },
   get XAyatanaLabel() { return currentLabel; },
   get XAyatanaLabelGuide() { return ""; },
-
-  ContextMenu(_x, _y) {},
-  ProvideXdgActivationToken(token) {
-    lastActivationToken = token || "";
-  },
-  SecondaryActivate(_x, _y) {
-    emit({ action: "toggle-pause" });
-  },
-  XAyatanaSecondaryActivate(_ts) {
-    emit({ action: "toggle-pause" });
-  },
-  Scroll(_delta, _orientation) {},
+  ContextMenu() {},
+  ProvideXdgActivationToken(token) { lastActivationToken = token || ""; },
+  SecondaryActivate() { emit({ action: "toggle-pause" }); },
+  XAyatanaSecondaryActivate() { emit({ action: "toggle-pause" }); },
+  Scroll() {},
 };
 
 const menuImpl = {
@@ -228,39 +183,31 @@ const menuImpl = {
   get Status() { return "normal"; },
   get IconThemePath() { return iconDir ? [iconDir] : []; },
 
-  GetLayout(parentId, _depth, _propNames) {
-    const items = buildMenuItems();
+  GetLayout(parentId) {
     if (parentId !== 0) {
-      const found = items.find((i) => i.id === parentId);
+      const found = menuItems.find((i) => i.id === parentId);
       return [menuRevision, [parentId, found ? found.props : {}, []]];
     }
-    const children = items.map(
-      (item) => new GLib.Variant("(ia{sv}av)", [item.id, item.props, []]),
-    );
-    const rootProps = {
-      "children-display": new GLib.Variant("s", "submenu"),
-    };
-    return [menuRevision, [0, rootProps, children]];
+    const children = menuItems.map((i) => new GLib.Variant("(ia{sv}av)", [i.id, i.props, []]));
+    return [menuRevision, [0, ROOT_PROPS, children]];
   },
 
-  GetGroupProperties(ids, _propNames) {
-    const items = buildMenuItems();
-    const result = [];
+  GetGroupProperties(ids) {
+    const out = [];
     for (const id of ids) {
-      const found = items.find((i) => i.id === id);
-      if (found) result.push([id, found.props]);
+      const found = menuItems.find((i) => i.id === id);
+      if (found) out.push([id, found.props]);
     }
-    return result;
+    return out;
   },
 
   GetProperty(id, name) {
-    const found = buildMenuItems().find((i) => i.id === id);
-    return found?.props[name] ?? new GLib.Variant("s", "");
+    return menuItems.find((i) => i.id === id)?.props[name] ?? V_EMPTY;
   },
 
-  Event(id, eventId, _data, _ts) {
+  Event(id, eventId) {
     if (eventId !== "clicked") return;
-    const found = buildMenuItems().find((i) => i.id === id);
+    const found = menuItems.find((i) => i.id === id);
     if (!found?.action) return;
     const payload = { action: found.action };
     if (found.action === "open-ui" && lastActivationToken) {
@@ -268,25 +215,16 @@ const menuImpl = {
       lastActivationToken = "";
     }
     emit(payload);
-    if (found.action === "quit") {
-      loop.quit();
-    }
+    if (found.action === "quit") loop.quit();
   },
 
   EventGroup(events) {
-    for (const [id, eventId, data, ts] of events) {
-      this.Event(id, eventId, data, ts);
-    }
+    for (const [id, eventId] of events) this.Event(id, eventId);
     return [];
   },
 
-  AboutToShow(_id) {
-    return false;
-  },
-
-  AboutToShowGroup(_ids) {
-    return [[], []];
-  },
+  AboutToShow() { return false; },
+  AboutToShowGroup() { return [[], []]; },
 };
 
 const bus = Gio.DBus.session;
@@ -308,21 +246,16 @@ function registerWithWatcher() {
     -1,
     null,
     (_conn, res) => {
-      try {
-        bus.call_finish(res);
-      } catch {
-        // Tray host might not be running (headless / minimal WM)
-      }
+      try { bus.call_finish(res); } catch {}
     },
   );
 }
 
-// Auto-register now AND re-register automatically if GNOME Shell / tray host restarts!
 const watchId = Gio.bus_watch_name_on_connection(
   bus,
   "org.kde.StatusNotifierWatcher",
   Gio.BusNameWatcherFlags.NONE,
-  () => registerWithWatcher(),
+  registerWithWatcher,
   null,
 );
 
@@ -334,11 +267,8 @@ function readNextLine() {
   stdinStream.read_line_async(GLib.PRIORITY_DEFAULT, null, (stream, res) => {
     try {
       const [lineBytes] = stream.read_line_finish(res);
-      if (lineBytes === null) {
-        loop.quit();
-        return;
-      }
-      const text = new TextDecoder().decode(lineBytes).trim();
+      if (lineBytes === null) { loop.quit(); return; }
+      const text = decoder.decode(lineBytes).trim();
       if (text) handleDaemonMessage(text);
       readNextLine();
     } catch {
@@ -356,11 +286,8 @@ function handleDaemonMessage(raw) {
     if (msg.paused) icon = "openscribe-paused";
     else if (msg.state === "committing") icon = "openscribe-committing";
     else if (msg.state === "handsfree_recording") icon = "openscribe-handsfree";
-    else if (msg.state === "ptt_recording" || msg.state === "double_tap_wait") {
-      icon = "openscribe-ptt";
-    } else if (msg.error) {
-      icon = "openscribe-error";
-    }
+    else if (msg.state === "ptt_recording" || msg.state === "double_tap_wait") icon = "openscribe-ptt";
+    else if (msg.error) icon = "openscribe-error";
 
     const nextLabel = msg.label || "";
     const nextPaused = Boolean(msg.paused);
@@ -381,12 +308,11 @@ function handleDaemonMessage(raw) {
     if (nextPaused !== currentPaused || nextHandsFree !== currentHandsFree) {
       currentPaused = nextPaused;
       currentHandsFree = nextHandsFree;
+      rebuildMenuItems();
       menuRevision++;
       menuExport.emit_signal("LayoutUpdated", new GLib.Variant("(ui)", [menuRevision, 0]));
     }
-  } catch {
-    // Ignore malformed messages
-  }
+  } catch {}
 }
 
 readNextLine();

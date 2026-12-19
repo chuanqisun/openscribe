@@ -6,6 +6,15 @@ export type DictationState =
   | "committing"
   | "paused";
 
+export function isActiveDictationState(state: DictationState): boolean {
+  return (
+    state === "ptt_recording" ||
+    state === "double_tap_wait" ||
+    state === "handsfree_recording" ||
+    state === "committing"
+  );
+}
+
 export type TriggerMode = "ptt" | "handsfree";
 
 export type AudioBackendName = "pipewire" | "pulseaudio" | "alsa";
@@ -144,15 +153,13 @@ export interface StateSnapshot {
   mode: TriggerMode | null;
   paused: boolean;
   rmsLevel: number;
+  /** Currently unsettled (uncommitted) live partial words for OSD, tray preview, and UI gray range. */
   interimText: string;
-  /** Only the currently unsettled (uncommitted) partial words for live gray highlighting. */
-  unsettledText: string;
   /** Most recent finalized segment with monotonic sequence number for range-tracked insertion. */
   lastCommitted: CommittedSegmentEvent | null;
   lastTranscript: string;
   lastError: string | null;
   audioBackend: AudioBackendName | "none";
-  inputdConnected: boolean;
   inputd: InputdStatus;
   secretStatus: SecretStatus;
   metrics: DictationMetrics;

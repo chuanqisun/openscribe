@@ -1,8 +1,8 @@
 import type { AudioDevice } from "../core/types.ts";
 import {
-  PcmChunker,
   commandExists,
   runTextCommand,
+  spawnRawPcmCapture,
   type AudioBackend,
   type AudioCaptureSession,
   type CaptureOptions,
@@ -32,9 +32,9 @@ export function parsePipeWireDump(rawJson: string): AudioDevice[] {
       obj.props?.["metadata.name"] === "default" &&
       Array.isArray(obj.metadata)
     ) {
-      const live = obj.metadata.find((m) => m.key === "default.audio.source");
-      const configured = obj.metadata.find((m) => m.key === "default.configured.audio.source");
-      const chosen = live ?? configured;
+      const chosen =
+        obj.metadata.find((m) => m.key === "default.audio.source") ??
+        obj.metadata.find((m) => m.key === "default.configured.audio.source");
       if (chosen?.value && typeof chosen.value === "object" && typeof chosen.value.name === "string") {
         defaultSourceName = chosen.value.name;
       }
@@ -69,7 +69,6 @@ export function parsePipeWireDump(rawJson: string): AudioDevice[] {
     });
   }
 
-  // Sort default first, then alphabetically by friendly label.
   devices.sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.label.localeCompare(b.label));
   return devices;
 }
@@ -84,9 +83,7 @@ export class PipeWireAudioBackend implements AudioBackend {
   readonly name = "pipewire" as const;
 
   async isAvailable(): Promise<boolean> {
-    if (!(await commandExists("pw-record")) || !(await commandExists("pw-dump"))) {
-      return false;
-    }
+    if (!commandExists("pw-record") || !commandExists("pw-dump")) return false;
     try {
       await runTextCommand(["pw-dump", "Metadata"]);
       return true;
@@ -96,8 +93,7 @@ export class PipeWireAudioBackend implements AudioBackend {
   }
 
   async listDevices(): Promise<AudioDevice[]> {
-    const raw = await runTextCommand(["pw-dump"]);
-    return parsePipeWireDump(raw);
+    return parsePipeWireDump(await runTextCommand(["pw-dump"]));
   }
 
   startCapture(options: CaptureOptions): AudioCaptureSession {
@@ -111,71 +107,10 @@ export class PipeWireAudioBackend implements AudioBackend {
       "-P",
       '{ application.name="OpenScribe" node.description="OpenScribe Dictation" }',
     ];
-
     if (options.deviceId && options.deviceId !== "default") {
       args.push(`--target=${options.deviceId}`);
     }
     args.push("-");
-
-    const proc = Bun.spawn(args, {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-
-    const chunker = new PcmChunker(options.sampleRate, options.chunkMs);
-    let stopped = false;
-    let aborted = false;
-
-    const readLoop = (async () => {
-      const reader = proc.stdout.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (aborted) break;
-          if (value && value.byteLength > 0) {
-            chunker.push(value, options.onChunk);
-          }
-        }
-      } catch (err) {
-        if (!stopped && !aborted) {
-          options.onError?.(err instanceof Error ? err : new Error(String(err)));
-        }
-      } finally {
-        if (!aborted) {
-          chunker.flush(options.onChunk);
-        }
-        reader.releaseLock();
-      }
-
-      const exitCode = await proc.exited;
-      if (!stopped && !aborted && exitCode !== 0) {
-        const errText = await new Response(proc.stderr).text().catch(() => "");
-        options.onError?.(new Error(`pw-record exited unexpectedly (${exitCode}): ${errText.trim()}`));
-      }
-    })();
-
-    return {
-      async stop() {
-        if (stopped || aborted) return;
-        stopped = true;
-        try {
-          proc.kill("SIGTERM");
-        } catch {
-          // Process already exited
-        }
-        await readLoop;
-      },
-      abort() {
-        if (aborted) return;
-        aborted = true;
-        stopped = true;
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // Process already exited
-        }
-      },
-    };
+    return spawnRawPcmCapture(args, options);
   }
 }

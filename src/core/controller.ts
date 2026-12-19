@@ -1,5 +1,6 @@
 import type { AudioBackend, AudioCaptureSession } from "../audio/backend.ts";
 import { mergeConfig, saveConfig } from "./config.ts";
+import { needsLeadingSpace } from "./format.ts";
 import type { SecretStore } from "./secrets.ts";
 import { DictationStateMachine } from "./state-machine.ts";
 import type {
@@ -26,9 +27,7 @@ interface ActiveSession {
   abortController: AbortController;
   sttPromise: Promise<void>;
   committing: boolean;
-  /** Serialized queue guaranteeing flushed segments type in exact order. */
   typingQueue: Promise<void>;
-  /** Number of committed segments already flushed live into the active input box. */
   flushedSegments: number;
 }
 
@@ -41,10 +40,24 @@ export interface ControllerDeps {
   onConfigUpdated?: (config: OpenScribeConfig) => void;
 }
 
+const FATAL_STT_ERR =
+  /(auth_error|quota_exceeded|unaccepted_terms|invalid_request|not set|not configured|HTTP 401|HTTP 403)/i;
+
+function emptyMetrics(): DictationMetrics {
+  return {
+    connectMs: null,
+    flushToCommitMs: null,
+    durationMs: 0,
+    bytesCaptured: 0,
+    bytesTransmitted: 0,
+    chunksSent: 0,
+  };
+}
+
 export class OpenScribeController {
   private config: OpenScribeConfig;
   private readonly sm: DictationStateMachine;
-  private audioBackend: AudioBackend | null;
+  private readonly audioBackend: AudioBackend | null;
   private readonly sttProvider: SttProvider;
   private readonly secretStore: SecretStore;
   private readonly inputBackend: InputBackend;
@@ -56,7 +69,6 @@ export class OpenScribeController {
 
   private rmsLevel = 0;
   private interimText = "";
-  private unsettledText = "";
   private committedSeq = 0;
   private lastCommitted: CommittedSegmentEvent | null = null;
   private lastTranscript = "";
@@ -68,17 +80,11 @@ export class OpenScribeController {
     masked: null,
     keyringAvailable: true,
   };
-  private metrics: DictationMetrics = {
-    connectMs: null,
-    flushToCommitMs: null,
-    durationMs: 0,
-    bytesCaptured: 0,
-    bytesTransmitted: 0,
-    chunksSent: 0,
-  };
+  private metrics: DictationMetrics = emptyMetrics();
 
   private readonly logs: LogEntry[] = [];
   private readonly listeners = new Set<(snapshot: StateSnapshot) => void>();
+  private readonly rmsListeners = new Set<(level: number) => void>();
   private readonly logListeners = new Set<(entry: LogEntry) => void>();
 
   constructor(deps: ControllerDeps) {
@@ -103,9 +109,7 @@ export class OpenScribeController {
 
   shutdown(): void {
     this.clearDoubleTapTimer();
-    if (this.activeSession) {
-      this.abortActiveSession("shutdown");
-    }
+    if (this.activeSession) this.abortActiveSession("shutdown");
     this.inputBackend.stop();
   }
 
@@ -125,8 +129,7 @@ export class OpenScribeController {
   }
 
   async listDevices(): Promise<AudioDevice[]> {
-    if (!this.audioBackend) return [];
-    return this.audioBackend.listDevices();
+    return this.audioBackend ? this.audioBackend.listDevices() : [];
   }
 
   async getSecretStatus(): Promise<SecretStatus> {
@@ -159,12 +162,10 @@ export class OpenScribeController {
       paused: this.sm.isPaused(),
       rmsLevel: this.rmsLevel,
       interimText: this.interimText,
-      unsettledText: this.unsettledText,
       lastCommitted: this.lastCommitted,
       lastTranscript: this.lastTranscript,
       lastError: this.lastError,
       audioBackend: this.audioBackend?.name ?? "none",
-      inputdConnected: this.inputBackend.isConnected(),
       inputd: this.inputBackend.getStatus(),
       secretStatus: this.secretStatus,
       metrics: { ...this.metrics },
@@ -172,9 +173,16 @@ export class OpenScribeController {
     };
   }
 
+  /** Subscribes to semantic state/transcript changes (never spammed by raw audio chunks). */
   subscribe(fn: (snapshot: StateSnapshot) => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  /** Subscribes to lightweight high-frequency microphone RMS level updates (0..1). */
+  subscribeRms(fn: (level: number) => void): () => void {
+    this.rmsListeners.add(fn);
+    return () => this.rmsListeners.delete(fn);
   }
 
   subscribeLogs(fn: (entry: LogEntry) => void): () => void {
@@ -188,7 +196,7 @@ export class OpenScribeController {
 
   clearTranscript(): void {
     this.lastTranscript = "";
-    this.unsettledText = "";
+    this.interimText = "";
     this.lastError = null;
     this.emitSnapshot();
   }
@@ -244,8 +252,7 @@ export class OpenScribeController {
           this.clearDoubleTapTimer();
           this.doubleTapTimer = setTimeout(() => {
             this.doubleTapTimer = null;
-            const timeoutEffects = this.sm.onDoubleTapTimeout();
-            this.applyEffects(timeoutEffects);
+            this.applyEffects(this.sm.onDoubleTapTimeout());
             this.emitSnapshot();
           }, eff.delayMs);
           break;
@@ -264,7 +271,7 @@ export class OpenScribeController {
   }
 
   /**
-   * Starts audio capture AT T=0 ms (synchronously!) and buffers PCM chunks into
+   * Starts audio capture synchronously at T=0 ms and buffers PCM chunks into
    * the PushStream while resolving the API key and establishing the ElevenLabs WS.
    */
   private async startSession(mode: TriggerMode): Promise<void> {
@@ -279,16 +286,8 @@ export class OpenScribeController {
     const sessionId = this.nextSessionId++;
     this.lastError = null;
     this.interimText = "";
-    this.unsettledText = "";
-    this.rmsLevel = 0;
-    this.metrics = {
-      connectMs: null,
-      flushToCommitMs: null,
-      durationMs: 0,
-      bytesCaptured: 0,
-      bytesTransmitted: 0,
-      chunksSent: 0,
-    };
+    this.setRms(0);
+    this.metrics = emptyMetrics();
 
     const maxBytes = Math.round(
       (this.config.audio.sampleRate * 2 * this.config.audio.maxPreBufferMs) / 1000,
@@ -296,18 +295,16 @@ export class OpenScribeController {
     const pushStream = createPushStream(maxBytes);
     const abortController = new AbortController();
 
-    // T=0 ms: Start microphone capture immediately before async API key / WS handshake!
     const capture = this.audioBackend.startCapture({
       deviceId: this.config.audio.deviceId,
       sampleRate: this.config.audio.sampleRate,
       chunkMs: this.config.audio.chunkMs,
       onChunk: (pcm, rms) => {
         if (this.activeSession?.id !== sessionId) return;
-        this.rmsLevel = rms;
         this.metrics.bytesCaptured += pcm.byteLength;
         this.metrics.durationMs = Math.round(performance.now() - this.activeSession.startedAt);
         pushStream.push(pcm);
-        this.emitSnapshot();
+        this.setRms(rms);
       },
       onError: (err) => {
         if (this.activeSession?.id !== sessionId) return;
@@ -335,23 +332,18 @@ export class OpenScribeController {
     const enqueueFlush = (segment: string) => {
       const cleaned = segment.trim();
       if (!cleaned) return;
-      const needsLeadingSpace =
-        session.flushedSegments > 0 && !/^[,.;:!?)\]}]/.test(cleaned);
-      const out = needsLeadingSpace ? ` ${cleaned}` : cleaned;
+      const out =
+        session.flushedSegments > 0 && needsLeadingSpace(this.lastTranscript, cleaned)
+          ? ` ${cleaned}`
+          : cleaned;
       session.flushedSegments++;
       this.interimText = "";
-      this.unsettledText = "";
       this.lastCommitted = { seq: ++this.committedSeq, text: cleaned };
       this.lastTranscript =
         session.flushedSegments === 1 ? cleaned : `${this.lastTranscript}${out}`;
       session.typingQueue = session.typingQueue.then(() => this.injectText(out));
       this.emitSnapshot();
     };
-
-    const isFatalSttError = (msg: string): boolean =>
-      /(auth_error|quota_exceeded|unaccepted_terms|invalid_request|not set|not configured|HTTP 401|HTTP 403)/i.test(
-        msg,
-      );
 
     session.sttPromise = (async () => {
       try {
@@ -381,29 +373,22 @@ export class OpenScribeController {
               onPartial: (_joined, unsettledOnly) => {
                 if (this.activeSession?.id !== sessionId) return;
                 const current = (unsettledOnly ?? "").trim();
-                this.unsettledText = current;
+                if (current === this.interimText) return;
                 this.interimText = current;
                 this.emitSnapshot();
               },
               onCommittedSegment: (segment) => {
                 if (this.activeSession?.id !== sessionId || abortController.signal.aborted) return;
                 reconnectAttempts = 0;
-                // Flush every finished segment straight into the focused input box & UI in real time!
                 enqueueFlush(segment);
               },
               onMetrics: (m) => {
                 if (this.activeSession?.id !== sessionId) return;
                 Object.assign(this.metrics, m);
-                this.emitSnapshot();
               },
             });
 
-            // In Hands-Free mode, NEVER stop listening unless the user explicitly stopped (committing) or aborted!
-            if (
-              session.mode === "handsfree" &&
-              !session.committing &&
-              !abortController.signal.aborted
-            ) {
+            if (session.mode === "handsfree" && !session.committing && !abortController.signal.aborted) {
               reconnectAttempts = 0;
               this.log("info", "Hands-Free stream refreshed; continuing to listen until Escape.");
               continue;
@@ -412,11 +397,10 @@ export class OpenScribeController {
           } catch (err) {
             if (abortController.signal.aborted) return;
             const errMsg = err instanceof Error ? err.message : String(err);
-            // In Hands-Free mode, transparently recover from silence/time-limit/transient WS closes!
             if (
               session.mode === "handsfree" &&
               !session.committing &&
-              !isFatalSttError(errMsg) &&
+              !FATAL_STT_ERR.test(errMsg) &&
               reconnectAttempts < 5
             ) {
               reconnectAttempts++;
@@ -430,13 +414,14 @@ export class OpenScribeController {
 
         if (abortController.signal.aborted || !lastResult) return;
 
-        const finalText = lastResult.text.trim();
-        this.metrics.connectMs = lastResult.connectMs;
-        this.metrics.flushToCommitMs = lastResult.flushToCommitMs;
-        this.metrics.bytesTransmitted = lastResult.bytesTransmitted;
-        this.metrics.chunksSent = lastResult.chunksSent;
+        Object.assign(this.metrics, {
+          connectMs: lastResult.connectMs,
+          flushToCommitMs: lastResult.flushToCommitMs,
+          bytesTransmitted: lastResult.bytesTransmitted,
+          chunksSent: lastResult.chunksSent,
+        });
 
-        // If a fallback settle timer finalized uncommitted text that wasn't already emitted via onCommittedSegment:
+        const finalText = lastResult.text.trim();
         if (finalText && session.flushedSegments === 0) {
           enqueueFlush(finalText);
         }
@@ -446,14 +431,12 @@ export class OpenScribeController {
         }
         await session.typingQueue;
 
-        if (this.lastTranscript) {
-          this.log(
-            "info",
-            `Committed (${this.lastTranscript.length} chars, connect=${lastResult.connectMs ?? "?"}ms, commit=${lastResult.flushToCommitMs ?? "?"}ms)`,
-          );
-        } else {
-          this.log("info", "Session completed with empty transcript.");
-        }
+        this.log(
+          "info",
+          this.lastTranscript
+            ? `Committed (${this.lastTranscript.length} chars, connect=${lastResult.connectMs ?? "?"}ms, commit=${lastResult.flushToCommitMs ?? "?"}ms)`
+            : "Session completed with empty transcript.",
+        );
       } catch (err) {
         if (!abortController.signal.aborted) {
           this.lastError = err instanceof Error ? err.message : String(err);
@@ -462,11 +445,9 @@ export class OpenScribeController {
       } finally {
         if (this.activeSession?.id === sessionId) {
           this.activeSession = null;
-          this.rmsLevel = 0;
           this.interimText = "";
-          this.unsettledText = "";
-          const finishEffects = this.sm.onSessionFinished();
-          this.applyEffects(finishEffects);
+          this.setRms(0);
+          this.applyEffects(this.sm.onSessionFinished());
           this.emitSnapshot();
         }
       }
@@ -478,16 +459,13 @@ export class OpenScribeController {
     if (!session || session.committing) return;
     session.committing = true;
 
-    // Brief trailing tail ensures the final consonant isn't clipped on key release.
     const tailMs = Math.max(0, Math.min(250, this.config.audio.trailingTailMs));
-    if (tailMs > 0) {
-      await Bun.sleep(tailMs);
-    }
+    if (tailMs > 0) await Bun.sleep(tailMs);
 
     if (this.activeSession?.id !== session.id) return;
     await session.capture.stop();
     session.pushStream.close();
-    this.rmsLevel = 0;
+    this.setRms(0);
     this.emitSnapshot();
   }
 
@@ -498,24 +476,23 @@ export class OpenScribeController {
     session.abortController.abort(new Error(reason));
     session.capture.abort();
     session.pushStream.abort(new Error(reason));
-    this.rmsLevel = 0;
     this.interimText = "";
-    this.unsettledText = "";
+    this.setRms(0);
     this.log("info", `Session aborted (${reason}).`);
     this.emitSnapshot();
   }
 
   private async injectText(text: string): Promise<void> {
-    if (this.uiWindowFocused) {
-      // OpenScribe's own Mini UI window has focus: its TranscriptBuffer already receives
-      // committed segments via WebSocket, and skipping uinput prevents injected Space/Enter
-      // keys from accidentally clicking OpenScribe's focused Hands-Free/Stop/Pause buttons!
-      return;
-    }
+    if (this.uiWindowFocused) return;
     const res = await this.inputBackend.typeText(text, this.config.input.typeDelayMs);
     if (!res.injected) {
       this.log("warn", `Transcript ready but not injected (${res.method}): "${text.slice(0, 60)}"`);
     }
+  }
+
+  private setRms(level: number): void {
+    this.rmsLevel = level;
+    for (const fn of this.rmsListeners) fn(level);
   }
 
   private log(level: LogEntry["level"], message: string): void {

@@ -14,22 +14,15 @@ export interface KeyringDriver {
 }
 
 const defaultKeyringDriver: KeyringDriver = {
-  async get(service, name) {
-    return (await bunSecrets.get({ service, name })) ?? null;
-  },
-  async set(service, name, value) {
-    await bunSecrets.set({ service, name, value });
-  },
-  async delete(service, name) {
-    return await bunSecrets.delete({ service, name });
-  },
+  get: (service, name) => bunSecrets.get({ service, name }).then((v) => v ?? null),
+  set: (service, name, value) => bunSecrets.set({ service, name, value }),
+  delete: (service, name) => bunSecrets.delete({ service, name }),
 };
 
 export function maskSecret(value: string | null): string | null {
-  if (!value) return null;
-  const trimmed = value.trim();
-  if (trimmed.length <= 8) return "********";
-  return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  return trimmed.length <= 8 ? "********" : `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
 }
 
 export class SecretStore {
@@ -47,35 +40,24 @@ export class SecretStore {
     this.env = options?.env ?? Bun.env;
   }
 
-  /**
-   * Resolution order:
-   * 1. ELEVENLABS_API_KEY environment variable (highest precedence, read-only override)
-   * 2. OS Secret Service / libsecret via Bun.secrets (GNOME Keyring / KWallet / KeePassXC)
-   * 3. 0600 dotfile (~/.config/openscribe/secrets.json) fallback
-   */
+  /** Resolution order: ELEVENLABS_API_KEY env -> OS keyring (libsecret) -> 0600 dotfile. */
   async getApiKey(): Promise<{ key: string | null; source: SecretSource; keyringAvailable: boolean }> {
     const envVal = this.env[ENV_VAR]?.trim();
     if (envVal) {
-      const keyringAvailable = await this.probeKeyring();
+      const keyringAvailable = await this.keyring.get(SERVICE_ID, SECRET_NAME).then(() => true, () => false);
       return { key: envVal, source: "env", keyringAvailable };
     }
 
     let keyringAvailable = true;
     try {
-      const stored = await this.keyring.get(SERVICE_ID, SECRET_NAME);
-      if (stored?.trim()) {
-        return { key: stored.trim(), source: "keyring", keyringAvailable: true };
-      }
+      const stored = (await this.keyring.get(SERVICE_ID, SECRET_NAME))?.trim();
+      if (stored) return { key: stored, source: "keyring", keyringAvailable: true };
     } catch {
       keyringAvailable = false;
     }
 
     const fileVal = await this.readDotfile();
-    if (fileVal) {
-      return { key: fileVal, source: "dotfile", keyringAvailable };
-    }
-
-    return { key: null, source: "none", keyringAvailable };
+    return { key: fileVal, source: fileVal ? "dotfile" : "none", keyringAvailable };
   }
 
   async getStatus(): Promise<SecretStatus> {
@@ -94,59 +76,29 @@ export class SecretStore {
   async setApiKey(rawKey: string): Promise<SecretStatus> {
     const value = rawKey.trim();
     if (!value) throw new Error("API key cannot be empty");
-
     try {
       await this.keyring.set(SERVICE_ID, SECRET_NAME, value);
-      // Clean up any stale dotfile copy if keyring succeeded.
-      await this.deleteDotfile();
-      return this.getStatus();
+      await Bun.file(this.dotfilePath).delete().catch(() => {});
     } catch {
-      await this.writeDotfile(value);
-      return this.getStatus();
+      await writePrivateFile(this.dotfilePath, JSON.stringify({ [SECRET_NAME]: value }, null, 2) + "\n");
     }
-  }
-
-  async clearApiKey(): Promise<SecretStatus> {
-    try {
-      await this.keyring.delete(SERVICE_ID, SECRET_NAME);
-    } catch {
-      // Ignore if keyring unavailable
-    }
-    await this.deleteDotfile();
     return this.getStatus();
   }
 
-  private async probeKeyring(): Promise<boolean> {
-    try {
-      await this.keyring.get(SERVICE_ID, SECRET_NAME);
-      return true;
-    } catch {
-      return false;
-    }
+  async clearApiKey(): Promise<SecretStatus> {
+    await this.keyring.delete(SERVICE_ID, SECRET_NAME).catch(() => {});
+    await Bun.file(this.dotfilePath).delete().catch(() => {});
+    return this.getStatus();
   }
 
   private async readDotfile(): Promise<string | null> {
     try {
-      const text = await Bun.file(this.dotfilePath).text();
-      const data = JSON.parse(text) as Record<string, unknown>;
+      const data = (await Bun.file(this.dotfilePath).json()) as Record<string, unknown>;
       return typeof data[SECRET_NAME] === "string" && data[SECRET_NAME].trim()
         ? data[SECRET_NAME].trim()
         : null;
     } catch {
       return null;
-    }
-  }
-
-  private async writeDotfile(value: string): Promise<void> {
-    const payload = JSON.stringify({ [SECRET_NAME]: value }, null, 2) + "\n";
-    await writePrivateFile(this.dotfilePath, payload);
-  }
-
-  private async deleteDotfile(): Promise<void> {
-    try {
-      await Bun.file(this.dotfilePath).delete();
-    } catch {
-      // File did not exist
     }
   }
 }

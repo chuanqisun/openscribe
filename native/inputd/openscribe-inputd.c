@@ -4,20 +4,9 @@
  *
  * Build (<80 ms, zero external dependencies):
  *   gcc -O2 -Wall -Wextra -o dist/openscribe-inputd native/inputd/openscribe-inputd.c
- *
- * Design highlights:
- *   - Grabs keyboard evdev nodes safely (EVIOCGKEY idle check, skips EBUSY devices
- *     already grabbed by KMonad/keyd, ignores its own virtual keyboard, watches
- *     /dev/input via inotify for hotplug).
- *   - Forwards Super down immediately so bare Super tap and Super+Click remain native.
- *   - On Super+V down: swallows V, injects inert KEY_F24 tap + synthetic Super up
- *     (preventing GNOME <Super>v tray AND Activities Overview AND stuck Super modifiers!).
- *   - Dynamically swallows Escape (configurable stop_key) ONLY while hands-free mode is active.
- *   - Types committed UTF-8 ASCII text through the same unified uinput device.
  */
 
 #define _GNU_SOURCE
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -39,18 +28,23 @@
 
 #define OPENSCRIBE_VENDOR  0x1D6B
 #define OPENSCRIBE_PRODUCT 0x05C1
-#define MAX_KBDS 32
-#define LINE_BUF_SIZE 65536
+#define MAX_KBDS           32
+#define LINE_BUF_SIZE      65536
 
 #define BITS_PER_LONG (sizeof(long) * 8)
-#define NBITS(x) ((((x) - 1) / BITS_PER_LONG) + 1)
-#define TEST_BIT(bit, array) ((array[(bit) / BITS_PER_LONG] >> ((bit) % BITS_PER_LONG)) & 1UL)
+#define NBITS(x)      ((((x) - 1) / BITS_PER_LONG) + 1)
+#define TEST_BIT(b,a) (((a)[(b) / BITS_PER_LONG] >> ((b) % BITS_PER_LONG)) & 1UL)
 
 typedef struct {
     int fd;
     char path[300];
     char name[128];
 } KbdDevice;
+
+typedef struct {
+    uint16_t code;
+    uint8_t shift;
+} KeyMap;
 
 static volatile sig_atomic_t g_running = 1;
 static int g_uinput_fd = -1;
@@ -78,6 +72,40 @@ static bool g_virt_mod_suppressed = false;
 static bool g_trigger_swallowed = false;
 static bool g_stop_swallowed = false;
 
+/* O(1) US-QWERTY ASCII -> (evdev keycode, shift) table */
+static const KeyMap ASCII_KEYMAP[128] = {
+    ['\t'] = { KEY_TAB, 0 },        ['\n'] = { KEY_ENTER, 0 },      [' ']  = { KEY_SPACE, 0 },
+    ['!']  = { KEY_1, 1 },          ['"']  = { KEY_APOSTROPHE, 1 }, ['#']  = { KEY_3, 1 },
+    ['$']  = { KEY_4, 1 },          ['%']  = { KEY_5, 1 },          ['&']  = { KEY_7, 1 },
+    ['\''] = { KEY_APOSTROPHE, 0 }, ['(']  = { KEY_9, 1 },          [')']  = { KEY_0, 1 },
+    ['*']  = { KEY_8, 1 },          ['+']  = { KEY_EQUAL, 1 },      [',']  = { KEY_COMMA, 0 },
+    ['-']  = { KEY_MINUS, 0 },      ['.']  = { KEY_DOT, 0 },        ['/']  = { KEY_SLASH, 0 },
+    ['0']  = { KEY_0, 0 },          ['1']  = { KEY_1, 0 },          ['2']  = { KEY_2, 0 },
+    ['3']  = { KEY_3, 0 },          ['4']  = { KEY_4, 0 },          ['5']  = { KEY_5, 0 },
+    ['6']  = { KEY_6, 0 },          ['7']  = { KEY_7, 0 },          ['8']  = { KEY_8, 0 },
+    ['9']  = { KEY_9, 0 },          [':']  = { KEY_SEMICOLON, 1 },  [';']  = { KEY_SEMICOLON, 0 },
+    ['<']  = { KEY_COMMA, 1 },      ['=']  = { KEY_EQUAL, 0 },      ['>']  = { KEY_DOT, 1 },
+    ['?']  = { KEY_SLASH, 1 },      ['@']  = { KEY_2, 1 },
+    ['A']  = { KEY_A, 1 }, ['B'] = { KEY_B, 1 }, ['C'] = { KEY_C, 1 }, ['D'] = { KEY_D, 1 },
+    ['E']  = { KEY_E, 1 }, ['F'] = { KEY_F, 1 }, ['G'] = { KEY_G, 1 }, ['H'] = { KEY_H, 1 },
+    ['I']  = { KEY_I, 1 }, ['J'] = { KEY_J, 1 }, ['K'] = { KEY_K, 1 }, ['L'] = { KEY_L, 1 },
+    ['M']  = { KEY_M, 1 }, ['N'] = { KEY_N, 1 }, ['O'] = { KEY_O, 1 }, ['P'] = { KEY_P, 1 },
+    ['Q']  = { KEY_Q, 1 }, ['R'] = { KEY_R, 1 }, ['S'] = { KEY_S, 1 }, ['T'] = { KEY_T, 1 },
+    ['U']  = { KEY_U, 1 }, ['V'] = { KEY_V, 1 }, ['W'] = { KEY_W, 1 }, ['X'] = { KEY_X, 1 },
+    ['Y']  = { KEY_Y, 1 }, ['Z'] = { KEY_Z, 1 },
+    ['[']  = { KEY_LEFTBRACE, 0 },  ['\\'] = { KEY_BACKSLASH, 0 },  [']']  = { KEY_RIGHTBRACE, 0 },
+    ['^']  = { KEY_6, 1 },          ['_']  = { KEY_MINUS, 1 },      ['`']  = { KEY_GRAVE, 0 },
+    ['a']  = { KEY_A, 0 }, ['b'] = { KEY_B, 0 }, ['c'] = { KEY_C, 0 }, ['d'] = { KEY_D, 0 },
+    ['e']  = { KEY_E, 0 }, ['f'] = { KEY_F, 0 }, ['g'] = { KEY_G, 0 }, ['h'] = { KEY_H, 0 },
+    ['i']  = { KEY_I, 0 }, ['j'] = { KEY_J, 0 }, ['k'] = { KEY_K, 0 }, ['l'] = { KEY_L, 0 },
+    ['m']  = { KEY_M, 0 }, ['n'] = { KEY_N, 0 }, ['o'] = { KEY_O, 0 }, ['p'] = { KEY_P, 0 },
+    ['q']  = { KEY_Q, 0 }, ['r'] = { KEY_R, 0 }, ['s'] = { KEY_S, 0 }, ['t'] = { KEY_T, 0 },
+    ['u']  = { KEY_U, 0 }, ['v'] = { KEY_V, 0 }, ['w'] = { KEY_W, 0 }, ['x'] = { KEY_X, 0 },
+    ['y']  = { KEY_Y, 0 }, ['z'] = { KEY_Z, 0 },
+    ['{']  = { KEY_LEFTBRACE, 1 },  ['|']  = { KEY_BACKSLASH, 1 },  ['}']  = { KEY_RIGHTBRACE, 1 },
+    ['~']  = { KEY_GRAVE, 1 },
+};
+
 static void handle_signal(int sig) {
     (void)sig;
     g_running = 0;
@@ -91,31 +119,23 @@ static bool any_phys_mod_down(void) {
     return g_phys_mod_primary || g_phys_mod_secondary;
 }
 
-static void uinput_emit(uint16_t type, uint16_t code, int32_t value) {
+static void uinput_key_event(uint16_t code, int32_t value) {
     if (g_uinput_fd < 0) return;
-    struct input_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = type;
-    ev.code = code;
-    ev.value = value;
-    if (write(g_uinput_fd, &ev, sizeof(ev)) < 0) {
+    struct input_event evs[2];
+    memset(evs, 0, sizeof(evs));
+    evs[0].type = EV_KEY;
+    evs[0].code = code;
+    evs[0].value = value;
+    evs[1].type = EV_SYN;
+    evs[1].code = SYN_REPORT;
+    if (write(g_uinput_fd, evs, sizeof(evs)) < 0) {
         /* ignore transient write errors */
     }
 }
 
-static void uinput_syn(void) {
-    uinput_emit(EV_SYN, SYN_REPORT, 0);
-}
-
-static void uinput_key_event(uint16_t code, int32_t value) {
-    uinput_emit(EV_KEY, code, value);
-    uinput_syn();
-}
-
 static void send_client_json(const char *json_line) {
     if (g_client_fd < 0) return;
-    size_t len = strlen(json_line);
-    ssize_t n = send(g_client_fd, json_line, len, MSG_NOSIGNAL);
+    ssize_t n = send(g_client_fd, json_line, strlen(json_line), MSG_NOSIGNAL);
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         close(g_client_fd);
         g_client_fd = -1;
@@ -129,16 +149,12 @@ static int setup_uinput(void) {
         fprintf(stderr, "[inputd] Failed to open /dev/uinput: %s\n", strerror(errno));
         return -1;
     }
-
     if (ioctl(fd, UI_SET_EVBIT, EV_KEY) < 0 || ioctl(fd, UI_SET_EVBIT, EV_SYN) < 0) {
         fprintf(stderr, "[inputd] UI_SET_EVBIT failed: %s\n", strerror(errno));
         close(fd);
         return -1;
     }
-
-    for (int code = 1; code < 248; code++) {
-        ioctl(fd, UI_SET_KEYBIT, code);
-    }
+    for (int code = 1; code < 248; code++) ioctl(fd, UI_SET_KEYBIT, code);
 
     struct uinput_setup usetup;
     memset(&usetup, 0, sizeof(usetup));
@@ -153,29 +169,23 @@ static int setup_uinput(void) {
         close(fd);
         return -1;
     }
-
     /* Give udev/libinput a brief moment to attach the virtual keyboard */
     usleep(80000);
     return fd;
 }
 
-static bool is_keyboard_device(int fd, struct input_id *out_id, char *name_buf, size_t name_len) {
-    struct input_id id;
-    memset(&id, 0, sizeof(id));
+static bool is_keyboard_device(int fd, char *name_buf, size_t name_len) {
+    struct input_id id = {0};
     if (ioctl(fd, EVIOCGID, &id) < 0) return false;
-    if (id.vendor == OPENSCRIBE_VENDOR && id.product == OPENSCRIBE_PRODUCT) {
-        return false; /* Never grab our own virtual keyboard */
-    }
-    if (out_id) *out_id = id;
+    if (id.vendor == OPENSCRIBE_VENDOR && id.product == OPENSCRIBE_PRODUCT) return false;
 
-    if (ioctl(fd, EVIOCGNAME(name_len), name_buf) < 0) {
-        snprintf(name_buf, name_len, "unknown");
-    }
+    if (ioctl(fd, EVIOCGNAME(name_len), name_buf) < 0) snprintf(name_buf, name_len, "unknown");
 
     unsigned long ev_bits[NBITS(EV_MAX)] = {0};
     unsigned long key_bits[NBITS(KEY_MAX)] = {0};
-    if (ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) < 0) return false;
-    if (!TEST_BIT(EV_KEY, ev_bits)) return false;
+    if (ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) < 0 || !TEST_BIT(EV_KEY, ev_bits)) {
+        return false;
+    }
     if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits) < 0) return false;
 
     /* Must look like a real typing keyboard (has A, V, ENTER, ESC) */
@@ -185,15 +195,12 @@ static bool is_keyboard_device(int fd, struct input_id *out_id, char *name_buf, 
 
 static void wait_until_keys_released(int fd) {
     unsigned long key_state[NBITS(KEY_MAX)];
-    for (int attempt = 0; attempt < 30; attempt++) {
+    for (int attempt = 0; attempt < 15; attempt++) {
         memset(key_state, 0, sizeof(key_state));
         if (ioctl(fd, EVIOCGKEY(sizeof(key_state)), key_state) < 0) return;
         bool any_down = false;
         for (size_t i = 0; i < NBITS(KEY_MAX); i++) {
-            if (key_state[i] != 0) {
-                any_down = true;
-                break;
-            }
+            if (key_state[i] != 0) { any_down = true; break; }
         }
         if (!any_down) return;
         usleep(10000);
@@ -208,7 +215,6 @@ static bool already_tracking_path(const char *path) {
 }
 
 static bool sysfs_bitmask_has_key(const char *cap_line, int keycode) {
-    /* Linux sysfs capabilities/key prints space-separated hex ulong words, MSB word first. */
     unsigned long words[32] = {0};
     int count = 0;
     const char *p = cap_line;
@@ -224,41 +230,34 @@ static bool sysfs_bitmask_has_key(const char *cap_line, int keycode) {
     int word_idx = keycode / (int)BITS_PER_LONG;
     int bit_idx = keycode % (int)BITS_PER_LONG;
     if (word_idx >= count) return false;
-    unsigned long target = words[count - 1 - word_idx];
-    return ((target >> bit_idx) & 1UL) != 0;
+    return ((words[count - 1 - word_idx] >> bit_idx) & 1UL) != 0;
 }
 
 static bool read_sysfs_kbd_info(const char *ev_name, char *name_out, size_t name_len) {
-    char cap_path[320];
-    snprintf(cap_path, sizeof(cap_path), "/sys/class/input/%s/device/capabilities/key", ev_name);
-    FILE *cf = fopen(cap_path, "r");
+    char path[320];
+    snprintf(path, sizeof(path), "/sys/class/input/%s/device/capabilities/key", ev_name);
+    FILE *cf = fopen(path, "r");
     if (!cf) return false;
     char cap_line[512] = {0};
     bool ok = fgets(cap_line, sizeof(cap_line), cf) != NULL;
     fclose(cf);
     if (!ok) return false;
 
-    /* Exact same typing-keyboard criterion as is_keyboard_device: has A, V, ENTER, ESC */
     if (!sysfs_bitmask_has_key(cap_line, KEY_A) || !sysfs_bitmask_has_key(cap_line, KEY_V) ||
         !sysfs_bitmask_has_key(cap_line, KEY_ENTER) || !sysfs_bitmask_has_key(cap_line, KEY_ESC)) {
         return false;
     }
 
-    char name_path[320];
-    snprintf(name_path, sizeof(name_path), "/sys/class/input/%s/device/name", ev_name);
-    FILE *nf = fopen(name_path, "r");
+    snprintf(path, sizeof(path), "/sys/class/input/%s/device/name", ev_name);
+    FILE *nf = fopen(path, "r");
     if (!nf) return false;
-    if (!fgets(name_out, (int)name_len, nf)) {
-        fclose(nf);
-        return false;
-    }
+    ok = fgets(name_out, (int)name_len, nf) != NULL;
     fclose(nf);
+    if (!ok) return false;
+
     size_t len = strlen(name_out);
-    while (len > 0 && (name_out[len - 1] == '\n' || name_out[len - 1] == '\r')) {
-        name_out[--len] = '\0';
-    }
-    if (strcmp(name_out, "OpenScribe Virtual Keyboard") == 0) return false;
-    return len > 0;
+    while (len > 0 && (name_out[len - 1] == '\n' || name_out[len - 1] == '\r')) name_out[--len] = '\0';
+    return len > 0 && strcmp(name_out, "OpenScribe Virtual Keyboard") != 0;
 }
 
 static void record_denied_keyboard(const char *name) {
@@ -278,16 +277,14 @@ static void try_add_keyboard(const char *ev_name, const char *path, bool dry_pro
             char sys_name[128] = {0};
             if (read_sysfs_kbd_info(ev_name, sys_name, sizeof(sys_name))) {
                 record_denied_keyboard(sys_name);
-                if (dry_probe) {
-                    printf("  [permission denied] %s — %s\n", path, sys_name);
-                }
+                if (dry_probe) printf("  [permission denied] %s — %s\n", path, sys_name);
             }
         }
         return;
     }
 
     char name[128] = {0};
-    if (!is_keyboard_device(fd, NULL, name, sizeof(name))) {
+    if (!is_keyboard_device(fd, name, sizeof(name))) {
         close(fd);
         return;
     }
@@ -364,14 +361,13 @@ static void remove_keyboard_at(int idx) {
     fprintf(stderr, "[inputd] Detached keyboard: %s (%s)\n", g_kbds[idx].path, g_kbds[idx].name);
     ioctl(g_kbds[idx].fd, EVIOCGRAB, 0);
     close(g_kbds[idx].fd);
-    g_kbds[idx] = g_kbds[g_kbd_count - 1];
-    g_kbd_count--;
+    g_kbds[idx] = g_kbds[--g_kbd_count];
 }
 
 /* Suppress GNOME Activities Overview + release virtual Super modifier cleanly */
 static void suppress_virtual_modifier(void) {
     if (g_virt_mod_suppressed) return;
-    /* KEY_F24 is verified inert in xkeyboard-config (unlike F20..F23!) */
+    /* KEY_F24 is verified inert in xkeyboard-config (unlike F20..F23) */
     uinput_key_event(KEY_F24, 1);
     uinput_key_event(KEY_F24, 0);
     if (g_phys_mod_primary) uinput_key_event((uint16_t)g_mod_primary, 0);
@@ -380,10 +376,8 @@ static void suppress_virtual_modifier(void) {
 }
 
 static void process_input_event(const struct input_event *ev) {
-    if (ev->type != EV_KEY) {
-        uinput_emit(ev->type, ev->code, ev->value);
-        return;
-    }
+    /* uinput only exposes EV_KEY + EV_SYN; every EV_KEY path emits its own SYN_REPORT. */
+    if (ev->type != EV_KEY) return;
 
     int code = ev->code;
     int val = ev->value; /* 0 = up, 1 = down, 2 = repeat */
@@ -393,10 +387,7 @@ static void process_input_event(const struct input_event *ev) {
         if (val == 1) {
             if (code == g_mod_primary) g_phys_mod_primary = true;
             else g_phys_mod_secondary = true;
-            if (!g_virt_mod_suppressed) {
-                uinput_emit(EV_KEY, (uint16_t)code, 1);
-                uinput_syn();
-            }
+            if (!g_virt_mod_suppressed) uinput_key_event((uint16_t)code, 1);
             return;
         }
         if (val == 0) {
@@ -407,23 +398,14 @@ static void process_input_event(const struct input_event *ev) {
                 g_trigger_swallowed = false;
                 send_client_json("{\"type\":\"trigger_up\"}\n");
             }
-
             if (g_virt_mod_suppressed) {
-                if (!any_phys_mod_down()) {
-                    g_virt_mod_suppressed = false;
-                }
-                return; /* Already synthetically released */
+                if (!any_phys_mod_down()) g_virt_mod_suppressed = false;
+                return;
             }
-
-            uinput_emit(EV_KEY, (uint16_t)code, 0);
-            uinput_syn();
+            uinput_key_event((uint16_t)code, 0);
             return;
         }
-        /* Modifier repeat */
-        if (!g_virt_mod_suppressed) {
-            uinput_emit(EV_KEY, (uint16_t)code, val);
-            uinput_syn();
-        }
+        if (!g_virt_mod_suppressed) uinput_key_event((uint16_t)code, val);
         return;
     }
 
@@ -435,9 +417,7 @@ static void process_input_event(const struct input_event *ev) {
             send_client_json("{\"type\":\"trigger_down\"}\n");
             return;
         }
-        if (val == 2 && g_trigger_swallowed) {
-            return; /* Swallow auto-repeat while holding PTT */
-        }
+        if (val == 2 && g_trigger_swallowed) return;
         if (val == 0 && g_trigger_swallowed) {
             g_trigger_swallowed = false;
             send_client_json("{\"type\":\"trigger_up\"}\n");
@@ -452,9 +432,7 @@ static void process_input_event(const struct input_event *ev) {
             send_client_json("{\"type\":\"stop_key\"}\n");
             return;
         }
-        if (val == 2 && g_stop_swallowed) {
-            return;
-        }
+        if (val == 2 && g_stop_swallowed) return;
         if (val == 0 && g_stop_swallowed) {
             g_stop_swallowed = false;
             return;
@@ -462,77 +440,15 @@ static void process_input_event(const struct input_event *ev) {
     }
 
     /* 4. Normal passthrough */
-    uinput_emit(EV_KEY, (uint16_t)code, val);
-    uinput_syn();
-}
-
-/* Minimal US-QWERTY ASCII -> (evdev keycode, shift) lookup table */
-static bool ascii_to_key(unsigned char c, uint16_t *code, bool *shift) {
-    *shift = false;
-    if (c >= 'a' && c <= 'z') {
-        static const uint16_t map[26] = {
-            KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J,
-            KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T,
-            KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z
-        };
-        *code = map[c - 'a'];
-        return true;
-    }
-    if (c >= 'A' && c <= 'Z') {
-        *shift = true;
-        return ascii_to_key((unsigned char)(c - 'A' + 'a'), code, shift) && ((*shift = true), true);
-    }
-    if (c >= '1' && c <= '9') {
-        *code = (uint16_t)(KEY_1 + (c - '1'));
-        return true;
-    }
-    switch (c) {
-        case '0': *code = KEY_0; return true;
-        case ' ': *code = KEY_SPACE; return true;
-        case '\n': *code = KEY_ENTER; return true;
-        case '\t': *code = KEY_TAB; return true;
-        case '-': *code = KEY_MINUS; return true;
-        case '_': *code = KEY_MINUS; *shift = true; return true;
-        case '=': *code = KEY_EQUAL; return true;
-        case '+': *code = KEY_EQUAL; *shift = true; return true;
-        case '[': *code = KEY_LEFTBRACE; return true;
-        case '{': *code = KEY_LEFTBRACE; *shift = true; return true;
-        case ']': *code = KEY_RIGHTBRACE; return true;
-        case '}': *code = KEY_RIGHTBRACE; *shift = true; return true;
-        case '\\': *code = KEY_BACKSLASH; return true;
-        case '|': *code = KEY_BACKSLASH; *shift = true; return true;
-        case ';': *code = KEY_SEMICOLON; return true;
-        case ':': *code = KEY_SEMICOLON; *shift = true; return true;
-        case '\'': *code = KEY_APOSTROPHE; return true;
-        case '"': *code = KEY_APOSTROPHE; *shift = true; return true;
-        case '`': *code = KEY_GRAVE; return true;
-        case '~': *code = KEY_GRAVE; *shift = true; return true;
-        case ',': *code = KEY_COMMA; return true;
-        case '<': *code = KEY_COMMA; *shift = true; return true;
-        case '.': *code = KEY_DOT; return true;
-        case '>': *code = KEY_DOT; *shift = true; return true;
-        case '/': *code = KEY_SLASH; return true;
-        case '?': *code = KEY_SLASH; *shift = true; return true;
-        case '!': *code = KEY_1; *shift = true; return true;
-        case '@': *code = KEY_2; *shift = true; return true;
-        case '#': *code = KEY_3; *shift = true; return true;
-        case '$': *code = KEY_4; *shift = true; return true;
-        case '%': *code = KEY_5; *shift = true; return true;
-        case '^': *code = KEY_6; *shift = true; return true;
-        case '&': *code = KEY_7; *shift = true; return true;
-        case '*': *code = KEY_8; *shift = true; return true;
-        case '(': *code = KEY_9; *shift = true; return true;
-        case ')': *code = KEY_0; *shift = true; return true;
-        default: return false;
-    }
+    uinput_key_event((uint16_t)code, val);
 }
 
 static void type_utf8_text(const char *text, unsigned int delay_us) {
     if (g_uinput_fd < 0 || !text) return;
-    /* Ensure modifier isn't stuck during typing */
-    if (any_phys_mod_down() && !g_virt_mod_suppressed) {
-        suppress_virtual_modifier();
-    }
+    if (any_phys_mod_down() && !g_virt_mod_suppressed) suppress_virtual_modifier();
+
+    unsigned int half = delay_us / 2;
+    unsigned int shift_gap = delay_us / 4;
 
     for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
         unsigned char c = *p;
@@ -542,44 +458,92 @@ static void type_utf8_text(const char *text, unsigned int delay_us) {
             else if (p[2] == 0x9C || p[2] == 0x9D) { c = '"'; p += 2; }
             else if (p[2] == 0x93 || p[2] == 0x94) { c = '-'; p += 2; }
             else if (p[2] == 0xA6) {
-                /* Ellipsis -> "..." */
                 for (int k = 0; k < 3; k++) {
                     uinput_key_event(KEY_DOT, 1);
+                    if (half) usleep(half);
                     uinput_key_event(KEY_DOT, 0);
-                    if (delay_us) usleep(delay_us);
+                    if (delay_us - half) usleep(delay_us - half);
                 }
                 p += 2;
                 continue;
             }
         }
+        if (c >= 128) continue;
 
-        uint16_t code = 0;
-        bool shift = false;
-        if (!ascii_to_key(c, &code, &shift)) continue;
+        KeyMap km = ASCII_KEYMAP[c];
+        if (!km.code) continue;
 
-        if (shift) {
+        if (km.shift) {
             uinput_key_event(KEY_LEFTSHIFT, 1);
-            if (delay_us) usleep(delay_us);
+            if (shift_gap) usleep(shift_gap);
         }
-        uinput_key_event(code, 1);
-        if (delay_us) usleep(delay_us);
-        uinput_key_event(code, 0);
-        if (shift) {
-            if (delay_us) usleep(delay_us);
+        uinput_key_event(km.code, 1);
+        if (half) usleep(half);
+        uinput_key_event(km.code, 0);
+        if (km.shift) {
+            if (shift_gap) usleep(shift_gap);
             uinput_key_event(KEY_LEFTSHIFT, 0);
         }
-        if (delay_us) usleep(delay_us);
+        if (delay_us - half) usleep(delay_us - half);
     }
 }
 
-/* Lightweight JSON field extractors for trusted local Unix socket commands */
-static bool json_get_int(const char *line, const char *key, int *out) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\":", key);
-    const char *p = strstr(line, pat);
-    if (!p) return false;
-    p += strlen(pat);
+/* String-aware top-level JSON field scanner (immune to key-order or text-value collisions). */
+static const char *skip_json_string(const char *p) {
+    if (*p != '"') return p;
+    for (p++; *p; p++) {
+        if (*p == '\\' && p[1]) { p++; continue; }
+        if (*p == '"') return p + 1;
+    }
+    return p;
+}
+
+static const char *json_find_value(const char *line, const char *key) {
+    size_t key_len = strlen(key);
+    const char *p = line;
     while (*p == ' ' || *p == '\t') p++;
+    if (*p != '{') return NULL;
+    p++;
+
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p != '"') break;
+        const char *kstart = p + 1;
+        const char *kend = skip_json_string(p);
+        if (kend <= kstart || kend[-1] != '"') break;
+        size_t klen = (size_t)((kend - 1) - kstart);
+        p = kend;
+
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != ':') break;
+        p++;
+        while (*p == ' ' || *p == '\t') p++;
+
+        if (klen == key_len && memcmp(kstart, key, key_len) == 0) return p;
+
+        if (*p == '"') {
+            p = skip_json_string(p);
+        } else {
+            int depth = 0;
+            while (*p) {
+                if (*p == '"') { p = skip_json_string(p); continue; }
+                if (*p == '{' || *p == '[') depth++;
+                else if (*p == '}' || *p == ']') {
+                    if (depth == 0) break;
+                    depth--;
+                } else if (*p == ',' && depth == 0) {
+                    break;
+                }
+                p++;
+            }
+        }
+    }
+    return NULL;
+}
+
+static bool json_get_int(const char *line, const char *key, int *out) {
+    const char *p = json_find_value(line, key);
+    if (!p) return false;
     char *end = NULL;
     long v = strtol(p, &end, 10);
     if (end == p) return false;
@@ -588,25 +552,16 @@ static bool json_get_int(const char *line, const char *key, int *out) {
 }
 
 static bool json_get_bool(const char *line, const char *key, bool *out) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\":", key);
-    const char *p = strstr(line, pat);
+    const char *p = json_find_value(line, key);
     if (!p) return false;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t') p++;
     if (strncmp(p, "true", 4) == 0) { *out = true; return true; }
     if (strncmp(p, "false", 5) == 0) { *out = false; return true; }
     return false;
 }
 
 static bool json_get_string(const char *line, const char *key, char *out, size_t out_size) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\":", key);
-    const char *p = strstr(line, pat);
-    if (!p) return false;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != '"') return false;
+    const char *p = json_find_value(line, key);
+    if (!p || *p != '"') return false;
     p++;
     size_t i = 0;
     while (*p && *p != '"' && i + 1 < out_size) {
@@ -635,9 +590,7 @@ static void handle_client_command(const char *line) {
 
     if (strcmp(cmd_type, "set_grab_escape") == 0) {
         bool enabled = false;
-        if (json_get_bool(line, "enabled", &enabled)) {
-            g_grab_escape = enabled;
-        }
+        if (json_get_bool(line, "enabled", &enabled)) g_grab_escape = enabled;
     } else if (strcmp(cmd_type, "set_binding") == 0) {
         int mod = 0, key = 0, stop = 0;
         if (json_get_int(line, "modifier", &mod) && mod > 0) {
@@ -663,11 +616,8 @@ static void handle_client_command(const char *line) {
             send_client_json("{\"type\":\"typed_ok\"}\n");
         }
     } else if (strcmp(cmd_type, "rescan") == 0) {
-        /* Detach any keyboards whose uaccess ACL was revoked on uninstall */
         for (int i = g_kbd_count - 1; i >= 0; i--) {
-            if (access(g_kbds[i].path, R_OK) != 0) {
-                remove_keyboard_at(i);
-            }
+            if (access(g_kbds[i].path, R_OK) != 0) remove_keyboard_at(i);
         }
         scan_keyboards(false);
         send_hello_json();
@@ -681,8 +631,7 @@ static int setup_unix_server(const char *sock_path) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
 
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
+    struct sockaddr_un addr = {0};
     addr.sun_family = AF_UNIX;
     if (strlen(sock_path) >= sizeof(addr.sun_path)) {
         fprintf(stderr, "[inputd] Socket path too long: %s\n", sock_path);
@@ -691,21 +640,16 @@ static int setup_unix_server(const char *sock_path) {
     }
     memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
 
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        fprintf(stderr, "[inputd] bind(%s) failed: %s\n", sock_path, strerror(errno));
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 4) < 0) {
+        fprintf(stderr, "[inputd] socket(%s) failed: %s\n", sock_path, strerror(errno));
         close(fd);
         return -1;
     }
     chmod(sock_path, 0660);
-    if (listen(fd, 4) < 0) {
-        close(fd);
-        return -1;
-    }
     return fd;
 }
 
 static void cleanup(void) {
-    /* Release any virtually held modifiers cleanly */
     if (g_uinput_fd >= 0) {
         uinput_key_event(KEY_LEFTSHIFT, 0);
         uinput_key_event((uint16_t)g_mod_primary, 0);
@@ -755,15 +699,10 @@ int main(int argc, char **argv) {
     if (g_uinput_fd < 0) return 1;
 
     g_server_fd = setup_unix_server(g_socket_path);
-    if (g_server_fd < 0) {
-        cleanup();
-        return 1;
-    }
+    if (g_server_fd < 0) { cleanup(); return 1; }
 
     g_inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (g_inotify_fd >= 0) {
-        inotify_add_watch(g_inotify_fd, "/dev/input", IN_CREATE | IN_ATTRIB);
-    }
+    if (g_inotify_fd >= 0) inotify_add_watch(g_inotify_fd, "/dev/input", IN_CREATE | IN_ATTRIB);
 
     scan_keyboards(false);
     fprintf(stderr, "[inputd] Ready on %s (%d keyboards grabbed)\n", g_socket_path, g_kbd_count);
@@ -776,28 +715,23 @@ int main(int argc, char **argv) {
         int nfds = 0;
 
         int server_idx = nfds++;
-        fds[server_idx].fd = g_server_fd;
-        fds[server_idx].events = POLLIN;
+        fds[server_idx] = (struct pollfd){ .fd = g_server_fd, .events = POLLIN };
 
         int client_idx = -1;
         if (g_client_fd >= 0) {
             client_idx = nfds++;
-            fds[client_idx].fd = g_client_fd;
-            fds[client_idx].events = POLLIN;
+            fds[client_idx] = (struct pollfd){ .fd = g_client_fd, .events = POLLIN };
         }
 
         int inotify_idx = -1;
         if (g_inotify_fd >= 0) {
             inotify_idx = nfds++;
-            fds[inotify_idx].fd = g_inotify_fd;
-            fds[inotify_idx].events = POLLIN;
+            fds[inotify_idx] = (struct pollfd){ .fd = g_inotify_fd, .events = POLLIN };
         }
 
         int kbd_start = nfds;
         for (int i = 0; i < g_kbd_count; i++) {
-            fds[nfds].fd = g_kbds[i].fd;
-            fds[nfds].events = POLLIN;
-            nfds++;
+            fds[nfds++] = (struct pollfd){ .fd = g_kbds[i].fd, .events = POLLIN };
         }
 
         int rc = poll(fds, (nfds_t)nfds, 500);
@@ -807,7 +741,6 @@ int main(int argc, char **argv) {
         }
         if (rc == 0) continue;
 
-        /* Accept new daemon connection (single active controller at a time) */
         if (fds[server_idx].revents & POLLIN) {
             int cfd = accept4(g_server_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (cfd >= 0) {
@@ -818,7 +751,6 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Read NDJSON commands from OpenScribe daemon */
         if (client_idx >= 0 && (fds[client_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t n = read(g_client_fd, rx_buf + rx_len, sizeof(rx_buf) - 1 - rx_len);
             if (n <= 0) {
@@ -840,21 +772,28 @@ int main(int argc, char **argv) {
                 }
                 size_t rem = rx_len - (size_t)(start - rx_buf);
                 if (rem > 0 && start != rx_buf) memmove(rx_buf, start, rem);
-                rx_len = rem;
-                if (rx_len >= sizeof(rx_buf) - 2) rx_len = 0;
+                rx_len = (rem >= sizeof(rx_buf) - 2) ? 0 : rem;
             }
         }
 
-        /* Hotplug new keyboards */
         if (inotify_idx >= 0 && (fds[inotify_idx].revents & POLLIN)) {
-            char ibuf[4096];
-            while (read(g_inotify_fd, ibuf, sizeof(ibuf)) > 0) {}
-            usleep(50000);
-            scan_keyboards(false);
-            send_hello_json();
+            char ibuf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+            bool event_changed = false;
+            ssize_t len;
+            while ((len = read(g_inotify_fd, ibuf, sizeof(ibuf))) > 0) {
+                for (char *ptr = ibuf; ptr < ibuf + len; ) {
+                    const struct inotify_event *ie = (const struct inotify_event *)ptr;
+                    if (ie->len > 0 && strncmp(ie->name, "event", 5) == 0) event_changed = true;
+                    ptr += sizeof(struct inotify_event) + ie->len;
+                }
+            }
+            if (event_changed) {
+                usleep(20000);
+                scan_keyboards(false);
+                send_hello_json();
+            }
         }
 
-        /* Process keyboard events */
         for (int i = g_kbd_count - 1; i >= 0; i--) {
             short rev = fds[kbd_start + i].revents;
             if (rev & (POLLHUP | POLLERR | POLLNVAL)) {
@@ -868,9 +807,7 @@ int main(int argc, char **argv) {
                 if (n == (ssize_t)sizeof(ev)) {
                     process_input_event(&ev);
                 } else {
-                    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                        remove_keyboard_at(i);
-                    }
+                    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) remove_keyboard_at(i);
                     break;
                 }
             }

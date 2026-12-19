@@ -8,72 +8,68 @@ export interface PushStreamHandle {
   getBufferedBytes(): number;
 }
 
-/**
- * Push-based ReadableStream (adapted from chuanqisun/code/half-duplex-transcription)
- * enabling immediate T=0 ms audio capture & pre-connection buffering before the
- * STT WebSocket finishes connecting.
- */
+/** Single-stream pull-based ReadableStream with exact `maxBufferedBytes` pre-connect cap. */
 export function createPushStream(maxBufferedBytes = 16000 * 2 * 15): PushStreamHandle {
-  let controller!: ReadableStreamDefaultController<Uint8Array>;
-  let closed = false;
+  const queue: Uint8Array[] = [];
+  let head = 0;
   let queuedBytes = 0;
+  let closed = false;
+  let abortReason: unknown = null;
+  let waitingCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
 
-  const stream = new ReadableStream<Uint8Array>({
-    start(ctrl) {
-      controller = ctrl;
-    },
-  });
-
-  // Wrap reader accounting transparently via a TransformStream so we know queue depth.
-  const tracked = new ReadableStream<Uint8Array>({
-    async start(outCtrl) {
-      const reader = stream.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) {
-            outCtrl.close();
-            break;
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(ctrl) {
+        if (head < queue.length) {
+          const chunk = queue[head++]!;
+          queuedBytes -= chunk.byteLength;
+          if (head > 32 && head * 2 >= queue.length) {
+            queue.splice(0, head);
+            head = 0;
           }
-          queuedBytes = Math.max(0, queuedBytes - value.byteLength);
-          outCtrl.enqueue(value);
-        }
-      } catch (err) {
-        outCtrl.error(err);
-      } finally {
-        reader.releaseLock();
-      }
+          ctrl.enqueue(chunk);
+        } else if (abortReason !== null) ctrl.error(abortReason);
+        else if (closed) ctrl.close();
+        else waitingCtrl = ctrl;
+      },
+      cancel() {
+        waitingCtrl = null;
+      },
     },
-  });
+    { highWaterMark: 0 },
+  );
 
   return {
-    stream: tracked,
-    push(chunk: Uint8Array) {
+    stream,
+    push(chunk) {
       if (closed || !chunk.byteLength) return;
-      if (queuedBytes + chunk.byteLength > maxBufferedBytes) {
-        // Hard cap pre-buffer to prevent unbounded memory growth if offline.
+      if (waitingCtrl) {
+        const ctrl = waitingCtrl;
+        waitingCtrl = null;
+        ctrl.enqueue(chunk);
         return;
       }
+      if (queuedBytes + chunk.byteLength > maxBufferedBytes) return;
+      queue.push(chunk);
       queuedBytes += chunk.byteLength;
-      controller.enqueue(chunk);
     },
     close() {
       if (closed) return;
       closed = true;
-      try {
-        controller.close();
-      } catch {}
+      const ctrl = waitingCtrl;
+      waitingCtrl = null;
+      try { ctrl?.close(); } catch {}
     },
-    abort(reason?: unknown) {
+    abort(reason) {
       if (closed) return;
       closed = true;
-      try {
-        controller.error(reason ?? new Error("Audio stream aborted"));
-      } catch {}
+      abortReason = reason ?? new Error("Audio stream aborted");
+      queue.length = head = queuedBytes = 0;
+      const ctrl = waitingCtrl;
+      waitingCtrl = null;
+      try { ctrl?.error(abortReason); } catch {}
     },
-    getBufferedBytes() {
-      return queuedBytes;
-    },
+    getBufferedBytes: () => queuedBytes,
   };
 }
 
@@ -85,9 +81,7 @@ export interface TranscribeStreamOptions {
   keepaliveIntervalMs?: number;
   signal?: AbortSignal;
   onState?: (state: string) => void;
-  /** Fired with (joinedPreviewText, unsettledPartialOnly). */
   onPartial?: (partialText: string, unsettledOnly?: string) => void;
-  /** Fired for each committed segment (enables incremental typing in hands-free mode). */
   onCommittedSegment?: (segmentText: string) => void;
   onMetrics?: (metrics: Partial<DictationMetrics>) => void;
 }

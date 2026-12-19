@@ -22,12 +22,9 @@ export interface ScribeWordToken {
   speaker_id?: string | null;
 }
 
-const WS_OPEN = 1;
 const WS_CONNECTING = 0;
-
-function bytesToBase64(bytes: Uint8Array): string {
-  return bytes.toBase64();
-}
+const WS_OPEN = 1;
+const utf8Decoder = new TextDecoder();
 
 function defaultWebSocketFactory(
   url: string,
@@ -42,13 +39,10 @@ function defaultWebSocketFactory(
   return options?.headers ? new WS(url, options) : new WS(url);
 }
 
-/**
- * Finds the first speaker_id associated with an actual spoken word token.
- */
+/** Finds the first speaker_id associated with an actual spoken word token. */
 export function findFirstSpeakerId(words: ScribeWordToken[]): string | null {
   for (const w of words) {
-    if (!w.speaker_id) continue;
-    if (w.type === "spacing" || w.type === "audio_event") continue;
+    if (!w.speaker_id || w.type === "spacing" || w.type === "audio_event") continue;
     if (w.text?.trim()) return w.speaker_id;
   }
   return null;
@@ -71,12 +65,9 @@ export function extractSpeakerText(
   for (const w of words) {
     if (w.type === "audio_event") continue;
     if (w.type === "spacing") {
-      if (inLockedRun && w.speaker_id === lockedSpeakerId && w.text) {
-        out += w.text;
-      }
+      if (inLockedRun && w.speaker_id === lockedSpeakerId && w.text) out += w.text;
       continue;
     }
-
     const token = w.text ?? "";
     if (!token.trim()) continue;
 
@@ -95,18 +86,13 @@ export function extractSpeakerText(
 }
 
 /**
- * High-performance ElevenLabs Scribe v3 Live WebSocket driver, adapted from
- * https://github.com/chuanqisun/code/tree/master/half-duplex-transcription:
- *
+ * ElevenLabs Scribe v3 Live WebSocket driver:
  * 1. Connects in parallel with T=0 ms mic capture (audio buffers in ReadableStream).
  * 2. Authenticates directly via `xi-api-key` upgrade header (or optional single-use token).
  * 3. Drains pre-connection buffered PCM on `session_started`, then streams live chunks.
- * 4. Uses 1-chunk lookbehind (`held`) so stopping the stream flushes every remaining
- *    byte and attaches `commit: true` directly to the final audio chunk.
- * 5. Emits `onCommittedSegment` immediately as segments finalize so live text flushes
- *    straight into the focused input box during dictation.
- * 6. Optional Speaker Lock (`diarize=true`): locks onto the first speaker detected in
- *    `diarized_transcript`, tracks `speakers_merged` re-IDs, and emits only that speaker.
+ * 4. Uses 1-chunk lookbehind (`held`) so stopping attaches `commit: true` to the final chunk.
+ * 5. Emits `onCommittedSegment` immediately as segments finalize for live text injection.
+ * 6. Optional Speaker Lock (`diarize=true`): locks onto first speaker and tracks `speakers_merged`.
  */
 export class ElevenLabsScribeProvider implements SttProvider {
   readonly id = "elevenlabs_scribe_v3_live";
@@ -142,7 +128,8 @@ export class ElevenLabsScribeProvider implements SttProvider {
       onMetrics,
     } = options;
 
-    if (!apiKey.trim()) {
+    const trimmedKey = apiKey.trim();
+    if (!trimmedKey) {
       throw new Error("ElevenLabs API key is not configured.");
     }
 
@@ -153,22 +140,13 @@ export class ElevenLabsScribeProvider implements SttProvider {
       commit_strategy: commitStrategy,
     });
 
-    const langs = this.config.language
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const langs = this.config.language.split(",").map((s) => s.trim()).filter(Boolean);
     if (langs.length > 0) {
       params.set("language_code", langs[0]!);
-      for (const secondary of langs.slice(1)) {
-        params.append("secondary_languages", secondary);
-      }
+      for (const secondary of langs.slice(1)) params.append("secondary_languages", secondary);
     }
-    if (speakerLock) {
-      params.set("diarize", "true");
-    }
-    if (this.config.noVerbatim) {
-      params.set("no_verbatim", "true");
-    }
+    if (speakerLock) params.set("diarize", "true");
+    if (this.config.noVerbatim) params.set("no_verbatim", "true");
     if (keepaliveIntervalMs && keepaliveIntervalMs >= 500 && keepaliveIntervalMs <= 10000) {
       params.set("keepalive_interval_ms", String(Math.round(keepaliveIntervalMs)));
     }
@@ -183,7 +161,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
       onState?.("fetching_token");
       const resp = await fetch(`https://${host}/v1/single-use-token/realtime_scribe`, {
         method: "POST",
-        headers: { "xi-api-key": apiKey.trim() },
+        headers: { "xi-api-key": trimmedKey },
         signal,
       });
       if (!resp.ok) {
@@ -193,17 +171,18 @@ export class ElevenLabsScribeProvider implements SttProvider {
       if (!data.token) throw new Error("ElevenLabs single-use token response missing token");
       params.set("token", data.token);
     } else {
-      wsHeaders = { "xi-api-key": apiKey.trim() };
+      wsHeaders = { "xi-api-key": trimmedKey };
     }
 
     const baseWs = this.wsBaseUrlOverride ?? `wss://${host}/v1/speech-to-text/realtime`;
-    const wsUrl = `${baseWs}?${params.toString()}`;
-
     onState?.("connecting");
-    const ws = this.wsFactory(wsUrl, wsHeaders ? { headers: wsHeaders } : undefined);
+    const ws = this.wsFactory(`${baseWs}?${params.toString()}`, wsHeaders ? { headers: wsHeaders } : undefined);
 
     let markReady!: () => void;
     const ready = new Promise<void>((r) => (markReady = r));
+
+    let markSettled!: () => void;
+    const settledDone = new Promise<void>((r) => (markSettled = r));
 
     let settled = false;
     let connectMs: number | null = null;
@@ -220,6 +199,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
     let commitSent = false;
     let held: Uint8Array | null = null;
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
+    let finishSession!: (finalText: string) => void;
 
     const renderJoined = (includePartial: boolean): string =>
       [...segments, includePartial ? partialText : ""]
@@ -234,25 +214,26 @@ export class ElevenLabsScribeProvider implements SttProvider {
       onCommittedSegment?.(cleaned);
     };
 
-    const sendChunk = (bytes: Uint8Array, commit: boolean): number => {
-      const payload = {
-        message_type: "input_audio_chunk",
-        audio_base_64: bytes.byteLength ? bytesToBase64(bytes) : "",
-        commit,
-        sample_rate: sampleRate,
-      };
-      ws.send(JSON.stringify(payload));
+    const sendChunk = (bytes: Uint8Array, commit: boolean) => {
+      ws.send(
+        JSON.stringify({
+          message_type: "input_audio_chunk",
+          audio_base_64: bytes.byteLength ? bytes.toBase64() : "",
+          commit,
+          sample_rate: sampleRate,
+        }),
+      );
       chunksSent++;
       bytesTransmitted += bytes.byteLength;
       onMetrics?.({ bytesTransmitted, chunksSent });
-      return bytes.byteLength;
     };
 
     let onAbortRef: (() => void) | null = null;
     const resultPromise = new Promise<TranscribeResult>((resolve, reject) => {
-      const finish = (finalText: string) => {
+      finishSession = (finalText: string) => {
         if (settled) return;
         settled = true;
+        markSettled();
         if (commitSentAt !== null && flushToCommitMs === null) {
           flushToCommitMs = Math.round(performance.now() - commitSentAt);
           onMetrics?.({ flushToCommitMs });
@@ -270,6 +251,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
       const fail = (err: unknown) => {
         if (settled) return;
         settled = true;
+        markSettled();
         reject(err instanceof Error ? err : new Error(String(err)));
       };
 
@@ -281,18 +263,18 @@ export class ElevenLabsScribeProvider implements SttProvider {
           const raw =
             typeof ev.data === "string"
               ? ev.data
-              : new TextDecoder().decode(ev.data as ArrayBuffer);
+              : utf8Decoder.decode(ev.data as ArrayBuffer);
           const msg = JSON.parse(raw) as Record<string, unknown>;
           const msgType = typeof msg.message_type === "string" ? msg.message_type : "";
 
           switch (msgType) {
-            case "session_started": {
+            case "session_started":
               connectMs = Math.round(performance.now() - startTs);
               onMetrics?.({ connectMs });
               markReady();
               return;
-            }
-            case "partial_transcript": {
+
+            case "partial_transcript":
               if (speakerLock && Array.isArray(msg.words) && msg.words.length > 0) {
                 const words = msg.words as ScribeWordToken[];
                 const previewSpeaker = lockedSpeakerId ?? findFirstSpeakerId(words);
@@ -302,7 +284,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
               }
               onPartial?.(renderJoined(true), partialText);
               return;
-            }
+
             case "committed_transcript":
             case "committed_transcript_with_timestamps": {
               const segText = typeof msg.text === "string" ? msg.text.trim() : "";
@@ -312,53 +294,38 @@ export class ElevenLabsScribeProvider implements SttProvider {
               if (!speakerLock) {
                 emitFinalSegment(segText);
                 onPartial?.(renderJoined(false), "");
-                if (commitSent) {
-                  finish(renderJoined(false));
-                }
+                if (commitSent) finishSession(renderJoined(false));
                 return;
               }
 
-              // Speaker Lock enabled: wait for matching `diarized_transcript` to filter by first speaker.
-              // If the committed segment is completely empty (e.g., silence), finish cleanly when committing.
               if (!segText) {
                 onPartial?.(renderJoined(false), "");
-                if (commitSent) {
-                  finish(renderJoined(false));
-                }
+                if (commitSent) finishSession(renderJoined(false));
                 return;
               }
 
               if (commitSent) {
-                if (diarizedDone.has(idx)) {
-                  finish(renderJoined(false));
-                } else {
-                  awaitingDiarizeIndex = idx;
-                }
+                if (diarizedDone.has(idx)) finishSession(renderJoined(false));
+                else awaitingDiarizeIndex = idx;
               }
               return;
             }
+
             case "diarized_transcript": {
               if (!speakerLock) return;
               const idx = typeof msg.segment_index === "number" ? msg.segment_index : diarizedDone.size;
               diarizedDone.add(idx);
               const words = Array.isArray(msg.words) ? (msg.words as ScribeWordToken[]) : [];
-
-              if (!lockedSpeakerId) {
-                lockedSpeakerId = findFirstSpeakerId(words);
-              }
-
-              const filtered = lockedSpeakerId
-                ? extractSpeakerText(words, lockedSpeakerId)
-                : "";
-              emitFinalSegment(filtered);
+              if (!lockedSpeakerId) lockedSpeakerId = findFirstSpeakerId(words);
+              emitFinalSegment(lockedSpeakerId ? extractSpeakerText(words, lockedSpeakerId) : "");
               onPartial?.(renderJoined(false), "");
-
               if (commitSent && awaitingDiarizeIndex !== null && idx >= awaitingDiarizeIndex) {
-                finish(renderJoined(false));
+                finishSession(renderJoined(false));
               }
               return;
             }
-            case "speakers_merged": {
+
+            case "speakers_merged":
               if (
                 speakerLock &&
                 lockedSpeakerId &&
@@ -369,7 +336,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
                 lockedSpeakerId = msg.to_speaker_id;
               }
               return;
-            }
+
             case "speaker_names":
             case "eager_end_of_turn":
             case "turn_resumed":
@@ -377,11 +344,11 @@ export class ElevenLabsScribeProvider implements SttProvider {
             case "keyterms_update_rejected":
             case "warning":
               return;
-            default: {
+
+            default:
               if (msg.error || msgType === "error" || msgType.endsWith("_error")) {
                 fail(`${msgType || "error"}: ${String(msg.error ?? JSON.stringify(msg))}`);
               }
-            }
           }
         } catch (err) {
           fail(err);
@@ -390,41 +357,37 @@ export class ElevenLabsScribeProvider implements SttProvider {
 
       ws.onerror = () => fail("ElevenLabs WebSocket error");
       ws.onclose = (ev) => {
-        if (!settled) {
-          if (commitSent && (segments.length > 0 || speakerLock)) {
-            finish(renderJoined(false));
-          } else {
-            fail(`WebSocket closed before commit (${ev.code}${ev.reason ? ` ${ev.reason}` : ""})`);
-          }
+        if (settled) return;
+        if (commitSent && (segments.length > 0 || speakerLock)) {
+          finishSession(renderJoined(false));
+        } else {
+          fail(`WebSocket closed before commit (${ev.code}${ev.reason ? ` ${ev.reason}` : ""})`);
         }
       };
-
-      // Expose finish trigger for auto-commit settle timer
-      (ws as unknown as { __finish?: (t: string) => void }).__finish = finish;
     });
 
-    // Avoid unhandled rejection noise if stream loop exits first.
+    // Avoid unhandled rejection noise if stream loop exits before `await resultPromise`.
     resultPromise.catch(() => {});
 
     const reader = audioStream.getReader();
     try {
-      await Promise.race([ready, resultPromise]);
+      await Promise.race([ready, settledDone]);
       if (settled) return await resultPromise;
 
       onState?.("streaming");
       let totalInputBytes = 0;
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
+      while (!settled && ws.readyState === WS_OPEN) {
+        const readPromise = reader.read();
+        readPromise.catch(() => {}); // Prevent unhandled rejection if releaseLock() aborts pending read
+        const next = await Promise.race([readPromise, settledDone.then(() => null)]);
+        if (!next || next.done) break;
         if (settled || ws.readyState !== WS_OPEN) break;
-        if (!value || !value.byteLength) continue;
 
+        const value = next.value;
+        if (!value?.byteLength) continue;
         totalInputBytes += value.byteLength;
-        // 1-chunk lookbehind: send previous chunk now, hold latest chunk for commit:true.
-        if (held) {
-          sendChunk(held, false);
-        }
+        if (held) sendChunk(held, false);
         held = value;
       }
 
@@ -443,14 +406,12 @@ export class ElevenLabsScribeProvider implements SttProvider {
         };
       }
 
-      // Flush final held chunk with commit: true
       commitSent = true;
       commitSentAt = performance.now();
       onState?.("committing");
       sendChunk(held ?? new Uint8Array(0), true);
       held = null;
 
-      // Safety fallback for auto-commit strategies (turn_prediction / vad) or silent/filtered commits
       const settleMs =
         commitStrategy === "manual"
           ? 6000
@@ -464,8 +425,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
           emitFinalSegment(leftover);
           onPartial?.(renderJoined(false), "");
         }
-        const finishFn = (ws as unknown as { __finish?: (t: string) => void }).__finish;
-        finishFn?.(renderJoined(false));
+        finishSession(renderJoined(false));
       }, settleMs);
 
       return await resultPromise;

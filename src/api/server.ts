@@ -3,7 +3,7 @@ import { getRuntimeDir } from "../core/config.ts";
 import type { OpenScribeController } from "../core/controller.ts";
 import { joinPath, writePrivateFile } from "../core/paths.ts";
 import { SetupManager } from "../core/setup.ts";
-import type { OpenScribeConfig } from "../core/types.ts";
+import type { HotkeyInputEvent, OpenScribeConfig } from "../core/types.ts";
 import uiHtml from "../ui/index.html";
 
 export interface RuntimeInfo {
@@ -12,6 +12,24 @@ export interface RuntimeInfo {
   token: string;
   pid: number;
 }
+
+interface WsClientData {
+  uiFocused: boolean;
+  wantRms: boolean;
+}
+
+const DISPATCH_ACTIONS: Record<string, HotkeyInputEvent["type"]> = {
+  "ptt-start": "trigger_down",
+  "ptt-end": "trigger_up",
+  "handsfree-start": "handsfree_start",
+  "handsfree-stop": "handsfree_stop",
+  "handsfree-toggle": "handsfree_toggle",
+  stop: "stop_key",
+  cancel: "cancel",
+  pause: "pause",
+  resume: "resume",
+  "toggle-pause": "toggle_pause",
+};
 
 export function getRuntimeInfoPath(): string {
   return joinPath(getRuntimeDir(), "openscribe.runtime.json");
@@ -22,9 +40,7 @@ async function getOrCreateSessionToken(): Promise<string> {
   try {
     const existing = (await Bun.file(tokenPath).text()).trim();
     if (existing.length >= 32) return existing;
-  } catch {
-    // First boot in this XDG_RUNTIME_DIR tmpfs session
-  }
+  } catch {}
   const fresh = crypto.getRandomValues(new Uint8Array(24)).toHex();
   await writePrivateFile(tokenPath, fresh + "\n");
   return fresh;
@@ -48,130 +64,107 @@ export async function startApiServer(options: {
   const setupManager = new SetupManager();
   const writeRuntimeFile = options.writeRuntimeFile ?? true;
   const token = await getOrCreateSessionToken();
-  const wsClients = new Set<ServerWebSocket<{ authenticated: boolean }>>();
+  const wsClients = new Set<ServerWebSocket<WsClientData>>();
 
-  const unsubState = controller.subscribe((snapshot) => {
-    const payload = JSON.stringify({ type: "state", data: snapshot });
+  const broadcast = (payload: string, filter?: (ws: ServerWebSocket<WsClientData>) => boolean) => {
     for (const ws of wsClients) {
+      if (filter && !filter(ws)) continue;
       try {
         ws.send(payload);
       } catch {}
     }
-  });
-
-  const unsubLog = controller.subscribeLogs((entry) => {
-    const payload = JSON.stringify({ type: "log", data: entry });
-    for (const ws of wsClients) {
-      try {
-        ws.send(payload);
-      } catch {}
-    }
-  });
-
-  const isAuthorized = (req: Request): boolean => {
-    const url = new URL(req.url);
-    const qTok = url.searchParams.get("token");
-    const hTok = req.headers.get("x-openscribe-token");
-    const auth = req.headers.get("authorization");
-    const bearer = auth?.startsWith("Bearer ") ? auth.slice(7).trim() : null;
-    return qTok === token || hTok === token || bearer === token;
   };
 
-  const json = (data: unknown, status = 200) =>
-    new Response(JSON.stringify(data), {
-      status,
-      headers: { "Content-Type": "application/json; charset=utf-8" },
-    });
+  const syncUiFocus = () => {
+    let anyFocused = false;
+    for (const ws of wsClients) {
+      if (ws.data.uiFocused) {
+        anyFocused = true;
+        break;
+      }
+    }
+    controller.setUiWindowFocused(anyFocused);
+  };
 
-  const server = Bun.serve<{ authenticated: boolean }>({
+  const unsubState = controller.subscribe((snapshot) =>
+    broadcast(JSON.stringify({ type: "state", data: snapshot })),
+  );
+  const unsubRms = controller.subscribeRms((level) => {
+    if (wsClients.size === 0) return;
+    broadcast(JSON.stringify({ type: "rms", level }), (ws) => ws.data.wantRms);
+  });
+  const unsubLog = controller.subscribeLogs((entry) =>
+    broadcast(JSON.stringify({ type: "log", data: entry })),
+  );
+
+  const isAuthorized = (req: Request, url: URL): boolean => {
+    const auth = req.headers.get("authorization");
+    const bearer = auth?.startsWith("Bearer ") ? auth.slice(7).trim() : null;
+    return (
+      url.searchParams.get("token") === token ||
+      req.headers.get("x-openscribe-token") === token ||
+      bearer === token
+    );
+  };
+
+  const json = (data: unknown, status = 200) => Response.json(data, { status });
+
+  const setupHandlers: Record<string, () => Promise<{ message: string }>> = {
+    "input-access/install": () => setupManager.installInputAccess(() => controller.rescanInput()),
+    "input-access/uninstall": () => setupManager.uninstallInputAccess(() => controller.rescanInput()),
+    "gnome-osd/install": () => setupManager.installGnomeOsd(),
+    "gnome-osd/uninstall": () => setupManager.uninstallGnomeOsd(),
+  };
+
+  const server = Bun.serve<WsClientData>({
     hostname: "127.0.0.1",
     port: options.port,
     development: Bun.env.NODE_ENV !== "production",
-    routes: {
-      "/": uiHtml,
-    },
+    routes: { "/": uiHtml },
     async fetch(req, srv) {
       const url = new URL(req.url);
 
-      // WebSocket live feed for Mini UI, GNOME OSD extension, and external clients
       if (url.pathname === "/ws") {
-        if (!isAuthorized(req)) return new Response("Unauthorized", { status: 401 });
-        if (srv.upgrade(req, { data: { authenticated: true } })) {
-          return undefined;
-        }
+        if (!isAuthorized(req, url)) return new Response("Unauthorized", { status: 401 });
+        const wantRms = url.searchParams.get("role") !== "osd";
+        if (srv.upgrade(req, { data: { uiFocused: false, wantRms } })) return undefined;
         return new Response("Upgrade failed", { status: 400 });
       }
 
-      if (!url.pathname.startsWith("/api/v1/")) {
-        return new Response("Not Found", { status: 404 });
-      }
+      if (!url.pathname.startsWith("/api/v1/")) return new Response("Not Found", { status: 404 });
+      if (!isAuthorized(req, url)) return json({ error: "Unauthorized" }, 401);
 
-      if (!isAuthorized(req)) {
-        return json({ error: "Unauthorized" }, 401);
-      }
-
+      const route = `${req.method} ${url.pathname}`;
       try {
-        if (req.method === "GET" && url.pathname === "/api/v1/state") {
-          return json(controller.getSnapshot());
-        }
-
-        if (req.method === "GET" && url.pathname === "/api/v1/logs") {
-          return json({ logs: controller.getLogs() });
-        }
-
-        if (req.method === "GET" && url.pathname === "/api/v1/devices") {
-          const devices = await controller.listDevices();
-          return json({ devices });
-        }
-
-        if (req.method === "GET" && url.pathname === "/api/v1/config") {
-          return json(controller.getConfig());
-        }
-
-        if (req.method === "PATCH" && url.pathname === "/api/v1/config") {
-          const patch = (await req.json()) as Partial<OpenScribeConfig>;
-          const updated = await controller.updateConfig(patch);
-          return json(updated);
-        }
-
-        if (req.method === "GET" && url.pathname === "/api/v1/secrets/elevenlabs") {
-          return json(await controller.getSecretStatus());
-        }
-
-        if (req.method === "PUT" && url.pathname === "/api/v1/secrets/elevenlabs") {
-          const body = (await req.json()) as { apiKey?: string };
-          if (!body.apiKey?.trim()) return json({ error: "apiKey is required" }, 400);
-          const status = await controller.setApiKey(body.apiKey);
-          return json(status);
-        }
-
-        if (req.method === "DELETE" && url.pathname === "/api/v1/secrets/elevenlabs") {
-          return json(await controller.clearApiKey());
-        }
-
-        if (req.method === "GET" && url.pathname === "/api/v1/setup") {
-          return json(await setupManager.getStatus(controller.getSnapshot().inputd));
+        switch (route) {
+          case "GET /api/v1/state":
+            return json(controller.getSnapshot());
+          case "GET /api/v1/logs":
+            return json({ logs: controller.getLogs() });
+          case "GET /api/v1/devices":
+            return json({ devices: await controller.listDevices() });
+          case "GET /api/v1/config":
+            return json(controller.getConfig());
+          case "PATCH /api/v1/config":
+            return json(await controller.updateConfig((await req.json()) as Partial<OpenScribeConfig>));
+          case "GET /api/v1/secrets/elevenlabs":
+            return json(await controller.getSecretStatus());
+          case "PUT /api/v1/secrets/elevenlabs": {
+            const body = (await req.json()) as { apiKey?: string };
+            if (!body.apiKey?.trim()) return json({ error: "apiKey is required" }, 400);
+            return json(await controller.setApiKey(body.apiKey));
+          }
+          case "DELETE /api/v1/secrets/elevenlabs":
+            return json(await controller.clearApiKey());
+          case "GET /api/v1/setup":
+            return json(await setupManager.getStatus(controller.getSnapshot().inputd));
         }
 
         if (req.method === "POST" && url.pathname.startsWith("/api/v1/setup/")) {
           const rest = url.pathname.slice("/api/v1/setup/".length);
-          let result: { message: string };
-          switch (rest) {
-            case "input-access/install":
-              result = await setupManager.installInputAccess(() => controller.rescanInput());
-              break;
-            case "input-access/uninstall":
-              result = await setupManager.uninstallInputAccess(() => controller.rescanInput());
-              break;
-            case "gnome-osd/install":
-              result = await setupManager.installGnomeOsd();
-              break;
-            case "gnome-osd/uninstall":
-              result = await setupManager.uninstallGnomeOsd();
-              break;
-            default:
-              return json({ error: `Unknown setup action: ${rest}` }, 404);
-          }
+          const handler = setupHandlers[rest];
+          if (!handler) return json({ error: `Unknown setup action: ${rest}` }, 404);
+          const result = await handler();
           controller.logMessage("info", result.message);
           const status = await setupManager.getStatus(controller.getSnapshot().inputd);
           return json({ ok: true, message: result.message, status });
@@ -179,48 +172,17 @@ export async function startApiServer(options: {
 
         if (req.method === "POST" && url.pathname.startsWith("/api/v1/action/")) {
           const action = url.pathname.slice("/api/v1/action/".length);
-          switch (action) {
-            case "ptt-start":
-              controller.dispatch({ type: "trigger_down" });
-              break;
-            case "ptt-end":
-              controller.dispatch({ type: "trigger_up" });
-              break;
-            case "handsfree-start":
-              controller.dispatch({ type: "handsfree_start" });
-              break;
-            case "handsfree-stop":
-              controller.dispatch({ type: "handsfree_stop" });
-              break;
-            case "handsfree-toggle":
-              controller.dispatch({ type: "handsfree_toggle" });
-              break;
-            case "stop":
-              controller.dispatch({ type: "stop_key" });
-              break;
-            case "cancel":
-              controller.dispatch({ type: "cancel" });
-              break;
-            case "pause":
-              controller.dispatch({ type: "pause" });
-              break;
-            case "resume":
-              controller.dispatch({ type: "resume" });
-              break;
-            case "toggle-pause":
-              controller.dispatch({ type: "toggle_pause" });
-              break;
-            case "clear-transcript":
-              controller.clearTranscript();
-              break;
-            case "open-ui":
-              onOpenUi?.();
-              break;
-            case "quit":
-              onQuit?.();
-              break;
-            default:
-              return json({ error: `Unknown action: ${action}` }, 404);
+          const eventType = DISPATCH_ACTIONS[action];
+          if (eventType) {
+            controller.dispatch({ type: eventType });
+          } else if (action === "clear-transcript") {
+            controller.clearTranscript();
+          } else if (action === "open-ui") {
+            onOpenUi?.();
+          } else if (action === "quit") {
+            onQuit?.();
+          } else {
+            return json({ error: `Unknown action: ${action}` }, 404);
           }
           return json({ ok: true, state: controller.getSnapshot().state });
         }
@@ -235,20 +197,18 @@ export async function startApiServer(options: {
         wsClients.add(ws);
         ws.send(JSON.stringify({ type: "state", data: controller.getSnapshot() }));
       },
-      message(_ws, raw) {
+      message(ws, raw) {
         try {
           const msg = JSON.parse(String(raw)) as { type?: string; focused?: boolean };
-          if (
-            (msg.type === "ui_window_focus" || msg.type === "ui_textarea_focus") &&
-            typeof msg.focused === "boolean"
-          ) {
-            controller.setUiWindowFocused(msg.focused);
+          if (msg.type === "ui_window_focus" && typeof msg.focused === "boolean") {
+            ws.data.uiFocused = msg.focused;
+            syncUiFocus();
           }
         } catch {}
       },
       close(ws) {
         wsClients.delete(ws);
-        if (wsClients.size === 0) controller.setUiWindowFocused(false);
+        syncUiFocus();
       },
     },
   });
@@ -257,12 +217,7 @@ export async function startApiServer(options: {
   const uiUrl = `http://127.0.0.1:${actualPort}/?token=${encodeURIComponent(token)}`;
   const runtimePath = getRuntimeInfoPath();
   if (writeRuntimeFile) {
-    const runtimeInfo: RuntimeInfo = {
-      port: actualPort,
-      url: uiUrl,
-      token,
-      pid: process.pid,
-    };
+    const runtimeInfo: RuntimeInfo = { port: actualPort, url: uiUrl, token, pid: process.pid };
     await writePrivateFile(runtimePath, JSON.stringify(runtimeInfo, null, 2) + "\n");
   }
 
@@ -272,6 +227,7 @@ export async function startApiServer(options: {
     url: uiUrl,
     async stop() {
       unsubState();
+      unsubRms();
       unsubLog();
       for (const ws of wsClients) {
         try {
@@ -279,6 +235,7 @@ export async function startApiServer(options: {
         } catch {}
       }
       wsClients.clear();
+      controller.setUiWindowFocused(false);
       server.stop(true);
       if (writeRuntimeFile) {
         await Bun.file(runtimePath).delete().catch(() => {});

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { startApiServer } from "../src/api/server.ts";
 import type { AudioBackend } from "../src/audio/backend.ts";
 import { DEFAULT_CONFIG } from "../src/core/config.ts";
 import { OpenScribeController } from "../src/core/controller.ts";
@@ -243,5 +244,109 @@ describe("OpenScribeController live segment flushing", () => {
     expect(typedCalls).toEqual([]);
     expect(controller.getSnapshot().lastCommitted?.text).toBe("Hello world with spaces");
     controller.shutdown();
+  });
+
+  test("tracks WS window focus per client and isolates RMS traffic from role=osd clients", async () => {
+    const typedCalls: string[] = [];
+    let stateEmits = 0;
+    let rmsEmits = 0;
+
+    const mockAudio: AudioBackend = {
+      name: "pipewire",
+      async isAvailable() { return true; },
+      async listDevices() { return []; },
+      startCapture(opts) {
+        const timer = setInterval(() => opts.onChunk(new Uint8Array(640), 0.42), 20);
+        return { async stop() { clearInterval(timer); }, abort() { clearInterval(timer); } };
+      },
+    };
+    const mockStt: SttProvider = {
+      id: "mock",
+      async transcribeStream(opts) {
+        const reader = opts.audioStream.getReader();
+        try {
+          let count = 0;
+          while (true) {
+            const { done } = await reader.read();
+            if (done) break;
+            count++;
+            opts.onMetrics?.({ chunksSent: count, bytesTransmitted: count * 640 });
+            if (count === 2) opts.onCommittedSegment?.("Focused test");
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        return { text: "Focused test", segments: ["Focused test"], connectMs: 5, flushToCommitMs: 5, bytesTransmitted: 1280, chunksSent: 2 };
+      },
+    };
+    const mockInput: InputBackend = {
+      isConnected: () => true,
+      getStatus: () => ({ connected: true, grabbedNames: ["Test Kbd"], deniedNames: [] }),
+      start() {}, stop() {}, updateBinding() {}, setGrabEscape() {}, rescan() {},
+      async typeText(text) { typedCalls.push(text); return { injected: true, method: "uinput" }; },
+    };
+
+    const config = structuredClone(DEFAULT_CONFIG);
+    config.audio.trailingTailMs = 0;
+    const controller = new OpenScribeController({
+      config,
+      audioBackend: mockAudio,
+      sttProvider: mockStt,
+      secretStore: new SecretStore({ env: { ELEVENLABS_API_KEY: "test_key" } }),
+      inputBackend: mockInput,
+    });
+    await controller.init();
+    controller.subscribe(() => stateEmits++);
+    controller.subscribeRms(() => rmsEmits++);
+
+    const api = await startApiServer({ controller, port: 0, writeRuntimeFile: false });
+    const uiWs = new WebSocket(`ws://127.0.0.1:${api.port}/ws?token=${api.token}`);
+    const osdWs = new WebSocket(`ws://127.0.0.1:${api.port}/ws?token=${api.token}&role=osd`);
+    let uiRmsFrames = 0;
+    let osdRmsFrames = 0;
+
+    try {
+      await Promise.all([
+        new Promise((r) => (uiWs.onopen = r)),
+        new Promise((r) => (osdWs.onopen = r)),
+      ]);
+      uiWs.onmessage = (ev) => {
+        if ((JSON.parse(String(ev.data)) as { type?: string }).type === "rms") uiRmsFrames++;
+      };
+      osdWs.onmessage = (ev) => {
+        if ((JSON.parse(String(ev.data)) as { type?: string }).type === "rms") osdRmsFrames++;
+      };
+
+      // Focus Mini UI then close its WS without blur while OSD stays open
+      uiWs.send(JSON.stringify({ type: "ui_window_focus", focused: true }));
+      await Bun.sleep(25);
+      uiWs.close();
+      await Bun.sleep(40);
+
+      // Reopen a second UI client unfocused to verify RMS delivery vs OSD isolation
+      const uiWs2 = new WebSocket(`ws://127.0.0.1:${api.port}/ws?token=${api.token}`);
+      await new Promise((r) => (uiWs2.onopen = r));
+      uiWs2.onmessage = (ev) => {
+        if ((JSON.parse(String(ev.data)) as { type?: string }).type === "rms") uiRmsFrames++;
+      };
+
+      controller.dispatch({ type: "trigger_down", ts: 1000 });
+      await Bun.sleep(160);
+      controller.dispatch({ type: "trigger_up", ts: 2000 });
+      await Bun.sleep(60);
+      uiWs2.close();
+
+      // Text MUST be injected because the focused UI WS already closed!
+      expect(typedCalls).toEqual(["Focused test"]);
+      // High-frequency audio chunks went to RMS channel, NOT semantic state broadcasts
+      expect(rmsEmits).toBeGreaterThanOrEqual(5);
+      expect(stateEmits).toBeLessThanOrEqual(6);
+      expect(uiRmsFrames).toBeGreaterThanOrEqual(4);
+      expect(osdRmsFrames).toBe(0);
+    } finally {
+      osdWs.close();
+      controller.shutdown();
+      await api.stop();
+    }
   });
 });

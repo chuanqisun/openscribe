@@ -1,3 +1,5 @@
+import { needsLeadingSpace } from "../core/format.ts";
+
 export interface SelectionRange {
   start: number;
   end: number;
@@ -7,13 +9,6 @@ export interface BufferParts {
   before: string;
   unsettled: string;
   after: string;
-}
-
-function needsLeadingSpace(prefix: string, nextText: string): boolean {
-  if (!prefix || !nextText) return false;
-  if (/\s$/.test(prefix)) return false;
-  if (/^[,.;:!?)\]}]/.test(nextText)) return false;
-  return true;
 }
 
 /**

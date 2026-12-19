@@ -10,8 +10,8 @@ import { createPushStream } from "../src/stt/provider.ts";
 describe("ElevenLabsScribeProvider (scribe_v3_live protocol)", () => {
   test("buffers audio pre-connection, sends xi-api-key header, flushes with 1-chunk lookbehind commit:true, and accumulates multi-segment commits", async () => {
     const receivedFrames: Array<{ audio_base_64: string; commit: boolean; sample_rate: number }> = [];
-    let observedHeaderKey: string | null = null;
-    let observedQuery: URLSearchParams | null = null;
+    let observedHeaderKey = null as string | null;
+    let observedQuery = null as URLSearchParams | null;
 
     const mockServer = Bun.serve({
       hostname: "127.0.0.1",
@@ -146,7 +146,7 @@ describe("ElevenLabsScribeProvider (scribe_v3_live protocol)", () => {
   });
 
   test("Speaker Lock enables diarize=true, tracks speakers_merged, and emits only the first speaker", async () => {
-    let observedQuery: URLSearchParams | null = null;
+    let observedQuery = null as URLSearchParams | null;
     let frameCount = 0;
 
     const mockServer = Bun.serve({
@@ -275,6 +275,74 @@ describe("ElevenLabsScribeProvider (scribe_v3_live protocol)", () => {
       expect(flushed).toEqual(["First speaker", "keeps talking."]);
       expect(res.text).toBe("First speaker keeps talking.");
     } finally {
+      mockServer.stop(true);
+    }
+  });
+
+  test("createPushStream enforces maxBufferedBytes under async cadence and supports reader handoff", async () => {
+    const push = createPushStream(1024);
+    for (let i = 0; i < 6; i++) {
+      push.push(new Uint8Array(512).fill(i + 1));
+      await Bun.sleep(2);
+    }
+    expect(push.getBufferedBytes()).toBe(1024);
+
+    // First reader drains buffered chunks, blocks on next read, then releases lock (hands-free reconnect)
+    const r1 = push.stream.getReader();
+    const first = await r1.read();
+    const second = await r1.read();
+    expect(first.value?.byteLength).toBe(512);
+    expect(second.value?.byteLength).toBe(512);
+    expect(push.getBufferedBytes()).toBe(0);
+
+    const pending = r1.read();
+    pending.catch(() => {});
+    r1.releaseLock();
+
+    // Second reader seamlessly receives subsequent live chunks
+    const r2 = push.stream.getReader();
+    const live = new Uint8Array([9, 8, 7]);
+    push.push(live);
+    const third = await r2.read();
+    expect(third.value).toEqual(live);
+    push.close();
+    expect((await r2.read()).done).toBe(true);
+    r2.releaseLock();
+  });
+
+  test("rejects immediately when WebSocket closes while audio stream is silent (no hang)", async () => {
+    const mockServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        return srv.upgrade(req) ? undefined : new Response("err", { status: 400 });
+      },
+      websocket: {
+        open(ws) {
+          ws.send(JSON.stringify({ message_type: "session_started" }));
+          setTimeout(() => ws.close(1011, "idle_timeout"), 30);
+        },
+        message() {},
+      },
+    });
+
+    const push = createPushStream();
+    try {
+      const provider = new ElevenLabsScribeProvider(DEFAULT_CONFIG.elevenlabs, {
+        wsBaseUrlOverride: `ws://127.0.0.1:${mockServer.port}/realtime`,
+      });
+      const t0 = performance.now();
+      await expect(
+        provider.transcribeStream({
+          apiKey: "xi_test_key",
+          audioStream: push.stream,
+          sampleRate: 16000,
+          commitStrategy: "turn_prediction",
+        }),
+      ).rejects.toThrow(/WebSocket closed before commit/);
+      expect(performance.now() - t0).toBeLessThan(300);
+    } finally {
+      push.abort();
       mockServer.stop(true);
     }
   });

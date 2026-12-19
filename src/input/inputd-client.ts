@@ -1,9 +1,8 @@
 import { getRuntimeDir, resolveEvdevCode } from "../core/config.ts";
-import { joinPath } from "../core/paths.ts";
+import { createLineParser, joinPath } from "../core/paths.ts";
 import type { HotkeyConfig, HotkeyInputEvent, InputdStatus } from "../core/types.ts";
 import type { InputBackend } from "./backend.ts";
 
-const utf8Decoder = new TextDecoder();
 type BunSocket = Awaited<ReturnType<typeof Bun.connect>>;
 
 export function resolveInputdSocketPath(configured?: string): string {
@@ -16,22 +15,23 @@ export function resolveInputdSocketPath(configured?: string): string {
  * - Global hotkey interception (Super+V, Super+Double-V, dynamic Escape grab)
  * - Unified uinput virtual keyboard text injection
  *
- * Automatically reconnects if `openscribe-inputd` starts or restarts after the daemon.
+ * Reconnects with exponential backoff if `openscribe-inputd` starts or restarts later.
  */
 export class InputdClient implements InputBackend {
-  private socketPath: string;
+  private readonly socketPath: string;
   private socket: BunSocket | null = null;
   private connected = false;
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private rxBuffer = "";
+  private reconnectDelayMs = 150;
+  private readonly parser: ReturnType<typeof createLineParser>;
   private onEvent: ((ev: HotkeyInputEvent) => void) | null = null;
-  private onConnectionChange?: (status: InputdStatus) => void;
+  private readonly onConnectionChange?: (status: InputdStatus) => void;
   private currentBinding: HotkeyConfig;
   private grabEscape = false;
   private grabbedNames: string[] = [];
   private deniedNames: string[] = [];
-  private pendingTypeResolve: (() => void) | null = null;
+  private readonly pendingTypeResolves: Array<() => void> = [];
 
   constructor(
     binding: HotkeyConfig,
@@ -43,6 +43,7 @@ export class InputdClient implements InputBackend {
     this.currentBinding = { ...binding };
     this.socketPath = resolveInputdSocketPath(options?.socketPath);
     this.onConnectionChange = options?.onConnectionChange;
+    this.parser = createLineParser((line) => this.handleMessage(line));
   }
 
   isConnected(): boolean {
@@ -69,6 +70,7 @@ export class InputdClient implements InputBackend {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.flushPendingTypes();
     try {
       this.socket?.end();
     } catch {}
@@ -78,27 +80,21 @@ export class InputdClient implements InputBackend {
 
   updateBinding(config: HotkeyConfig): void {
     this.currentBinding = { ...config };
-    if (this.connected) {
-      this.sendJson({
-        type: "set_binding",
-        modifier: resolveEvdevCode(config.modifier, 125),
-        key: resolveEvdevCode(config.key, 47),
-        stop_key: resolveEvdevCode(config.stopKey, 1),
-      });
-    }
+    this.sendJson({
+      type: "set_binding",
+      modifier: resolveEvdevCode(config.modifier, 125),
+      key: resolveEvdevCode(config.key, 47),
+      stop_key: resolveEvdevCode(config.stopKey, 1),
+    });
   }
 
   setGrabEscape(enabled: boolean): void {
     this.grabEscape = enabled;
-    if (this.connected) {
-      this.sendJson({ type: "set_grab_escape", enabled });
-    }
+    this.sendJson({ type: "set_grab_escape", enabled });
   }
 
   rescan(): void {
-    if (this.connected) {
-      this.sendJson({ type: "rescan" });
-    }
+    this.sendJson({ type: "rescan" });
   }
 
   async typeText(text: string, delayMs: number): Promise<{ injected: boolean; method: string }> {
@@ -108,18 +104,17 @@ export class InputdClient implements InputBackend {
     }
 
     const done = new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        if (this.pendingTypeResolve) {
-          this.pendingTypeResolve = null;
-          resolve();
-        }
-      }, Math.max(1500, text.length * (delayMs + 5) + 500));
-
-      this.pendingTypeResolve = () => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        this.pendingTypeResolve = null;
+        const idx = this.pendingTypeResolves.indexOf(finish);
+        if (idx >= 0) this.pendingTypeResolves.splice(idx, 1);
         resolve();
       };
+      const timer = setTimeout(finish, Math.max(1500, text.length * (delayMs + 5) + 500));
+      this.pendingTypeResolves.push(finish);
     });
 
     this.sendJson({
@@ -132,16 +127,21 @@ export class InputdClient implements InputBackend {
     return { injected: true, method: "uinput" };
   }
 
+  private flushPendingTypes(): void {
+    while (this.pendingTypeResolves.length > 0) {
+      this.pendingTypeResolves.shift()?.();
+    }
+  }
+
   private setConnected(val: boolean): void {
     const changed = this.connected !== val;
     this.connected = val;
     if (!val) {
       this.grabbedNames = [];
       this.deniedNames = [];
+      this.flushPendingTypes();
     }
-    if (changed) {
-      this.onConnectionChange?.(this.getStatus());
-    }
+    if (changed) this.onConnectionChange?.(this.getStatus());
   }
 
   private sendJson(obj: Record<string, unknown>): void {
@@ -156,25 +156,18 @@ export class InputdClient implements InputBackend {
   private async connect(): Promise<void> {
     if (this.stopped) return;
     try {
-      const sock = await Bun.connect({
+      this.socket = await Bun.connect({
         unix: this.socketPath,
         socket: {
           open: (s) => {
             this.socket = s;
-            this.rxBuffer = "";
+            this.reconnectDelayMs = 150;
+            this.parser.reset();
             this.setConnected(true);
             this.updateBinding(this.currentBinding);
             this.setGrabEscape(this.grabEscape);
           },
-          data: (_s, data) => {
-            this.rxBuffer += utf8Decoder.decode(data, { stream: true });
-            let idx: number;
-            while ((idx = this.rxBuffer.indexOf("\n")) !== -1) {
-              const line = this.rxBuffer.slice(0, idx).trim();
-              this.rxBuffer = this.rxBuffer.slice(idx + 1);
-              if (line) this.handleMessage(line);
-            }
-          },
+          data: (_s, data) => this.parser.push(data),
           close: () => {
             this.socket = null;
             this.setConnected(false);
@@ -187,7 +180,6 @@ export class InputdClient implements InputBackend {
           },
         },
       });
-      this.socket = sock;
     } catch {
       this.setConnected(false);
       this.scheduleReconnect();
@@ -208,28 +200,24 @@ export class InputdClient implements InputBackend {
           this.onConnectionChange?.(this.getStatus());
           break;
         case "trigger_down":
-          this.onEvent?.({ type: "trigger_down" });
-          break;
         case "trigger_up":
-          this.onEvent?.({ type: "trigger_up" });
-          break;
         case "stop_key":
-          this.onEvent?.({ type: "stop_key" });
+          this.onEvent?.({ type: msg.type });
           break;
         case "typed_ok":
-          this.pendingTypeResolve?.();
+          this.pendingTypeResolves.shift()?.();
           break;
       }
-    } catch {
-      // Ignore malformed line
-    }
+    } catch {}
   }
 
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer) return;
+    const delay = this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(2000, this.reconnectDelayMs * 2);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       void this.connect();
-    }, 2000);
+    }, delay);
   }
 }
