@@ -1,10 +1,9 @@
 import { joinPath, writePrivateFile } from "./paths.ts";
+import { getConfigHome } from "./runtime.ts";
 import type { OpenScribeConfig } from "./types.ts";
 
 export function getConfigDir(): string {
-  const xdg = Bun.env.XDG_CONFIG_HOME;
-  const home = Bun.env.HOME ?? "/tmp";
-  return joinPath(xdg && xdg.trim() ? xdg : joinPath(home, ".config"), "openscribe");
+  return joinPath(getConfigHome(), "openscribe");
 }
 
 export function getRuntimeDir(): string {

@@ -4,7 +4,8 @@ set -euo pipefail
 UUID="openscribe-osd@openscribe.dev"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_DIR="$(cd "${SCRIPT_DIR}/../shell/gnome-osd" && pwd)"
-EXT_DIR="${HOME}/.local/share/gnome-shell/extensions"
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+EXT_DIR="${DATA_HOME}/gnome-shell/extensions"
 TARGET="${EXT_DIR}/${UUID}"
 
 mkdir -p "${EXT_DIR}"

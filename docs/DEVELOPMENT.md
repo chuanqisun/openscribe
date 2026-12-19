@@ -35,22 +35,28 @@ bun run ctl open-ui     # Open/focus single-instance Mini UI window
 
 ## Release Workflow (Single-Executable GitHub Releases)
 
-Tagged commits (`v*`) automatically trigger [.github/workflows/release.yml](../.github/workflows/release.yml) to build and publish standalone Linux single executables for both `linux-x64` (`ubuntu-latest`) and `linux-arm64` (`ubuntu-24.04-arm`).
+Releases are initiated from [package.json](../package.json) using `bun pm version`, which bumps `"version"`, commits the change, and creates an annotated `vX.Y.Z` git tag. Pushing a `v*` tag automatically triggers [.github/workflows/release.yml](../.github/workflows/release.yml) to build and publish standalone Linux single executables for both `linux-x64` (`ubuntu-latest`) and `linux-arm64` (`ubuntu-24.04-arm`).
 
 ### Cutting a Release
 
-1. Add a `## vX.Y.Z` section to [CHANGELOG.md](../CHANGELOG.md) (the release workflow extracts this section automatically for the GitHub Release notes, falling back to auto-generated notes if omitted).
-2. Commit your changes, tag the commit, and push the tag:
+1. Add a `## vX.Y.Z` section to [CHANGELOG.md](../CHANGELOG.md) and commit your working tree changes (`bun pm version` requires a clean git working tree; the release workflow extracts the matching changelog section automatically for the GitHub Release notes, falling back to auto-generated notes if omitted).
+2. Bump the version and create the release commit + `vX.Y.Z` tag via Bun, then push the branch and tag:
    ```bash
-   git tag v1.0.0
-   git push origin master --tags
+   # Preview the next version without writing or tagging (optional)
+   bun pm version patch --dry-run
+
+   # Bump package.json, commit, and create annotated tag vX.Y.Z
+   bun pm version patch   # or: minor | major | prerelease --preid beta | <x.y.z>
+
+   # Push the release commit and its annotated tag to trigger GitHub Actions
+   git push origin master --follow-tags
    ```
 3. GitHub Actions (`Release` workflow) will:
    - Run `bun test` and `bunx tsc --noEmit` on both `x64` and `arm64`.
    - Build native `dist/openscribe-inputd` + compile `src/release-entry.ts` via `scripts/build-release.sh --tarball`, embedding all runtime assets (`openscribe-inputd`, `shell/*.gjs`, `shell/gnome-osd/*`, `assets/icons/*.svg`, `scripts/*.sh`) and baking `vX.Y.Z (<short-sha>)` into `--version` and the Mini UI footer.
    - Smoke-test each extracted single binary from `/tmp` in an isolated `HOME`.
    - Generate `SHA256SUMS.txt` and publish `openscribe-linux-x64.tar.gz`, `openscribe-linux-arm64.tar.gz`, and `SHA256SUMS.txt` to the GitHub Release.
-4. You can also re-run or trigger a release manually via **Actions → Release → Run workflow** (`workflow_dispatch`).
+4. You can also re-run or publish an existing release manually via **Actions → Release → Run workflow** (`workflow_dispatch`, providing the `vX.Y.Z` tag).
 
 ### Building & Testing a Single Executable Locally
 

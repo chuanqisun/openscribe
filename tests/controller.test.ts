@@ -5,6 +5,7 @@ import type { AudioBackend } from "../src/audio/backend.ts";
 import { DEFAULT_CONFIG } from "../src/core/config.ts";
 import { OpenScribeController } from "../src/core/controller.ts";
 import { joinPath } from "../src/core/paths.ts";
+import { installDesktopIntegration } from "../src/core/runtime.ts";
 import { SecretStore } from "../src/core/secrets.ts";
 import { SetupManager, formatGitDescribe } from "../src/core/setup.ts";
 import type { InputBackend } from "../src/input/backend.ts";
@@ -445,6 +446,17 @@ describe("OpenScribeController live segment flushing", () => {
       expect(formatGitDescribe("v1.0.0-0-g70c975b")).toBe("v1.0.0 (70c975b)");
       expect(formatGitDescribe("v1.0.0-3-g70c975b")).toBe("v1.0.0+3 (70c975b)");
       expect(formatGitDescribe("70c975b")).toBe("70c975b");
+
+      // installDesktopIntegration heals any broken GNOME OSD symlink across binary <-> source migrations
+      const osdLink = joinPath(tmpHome, ".local", "share", "gnome-shell", "extensions", "openscribe-osd@openscribe.dev");
+      await $`mkdir -p ${joinPath(tmpHome, ".local", "share", "gnome-shell", "extensions")} && ln -sfn /nonexistent/old/shell/gnome-osd ${osdLink}`.quiet();
+      await installDesktopIntegration({ homeDir: tmpHome, configHome: joinPath(tmpHome, ".config"), autostart: true });
+      const healed = (await $`readlink -f ${osdLink}`.text()).trim();
+      expect(healed.endsWith("/shell/gnome-osd")).toBe(true);
+      expect(await Bun.file(joinPath(tmpHome, ".local", "bin", "openscribe-ctl")).exists()).toBe(true);
+      expect(await Bun.file(joinPath(tmpHome, ".local", "share", "icons", "hicolor", "scalable", "apps", "openscribe.svg")).exists()).toBe(true);
+      expect(await Bun.file(joinPath(tmpHome, ".local", "share", "applications", "openscribe.desktop")).exists()).toBe(true);
+      expect(await mgr.isAutostartEnabled()).toBe(true);
     } finally {
       await $`rm -rf ${tmpHome}`.nothrow().quiet();
     }

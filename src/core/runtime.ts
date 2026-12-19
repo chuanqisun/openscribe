@@ -10,6 +10,8 @@ export interface EmbeddedAsset {
 }
 
 const SOURCE_ROOT = joinPath(import.meta.dir, "..", "..");
+export const GNOME_EXT_UUID = "openscribe-osd@openscribe.dev";
+
 let embeddedAssets: EmbeddedAsset[] | null = null;
 let runtimeReadyPromise: Promise<string> | null = null;
 
@@ -38,26 +40,29 @@ export function getDataHome(homeDir?: string): string {
   return joinPath(homeDir ?? Bun.env.HOME ?? "/tmp", ".local", "share");
 }
 
+export function getConfigHome(homeDir?: string, configHomeOverride?: string): string {
+  if (configHomeOverride?.trim()) return configHomeOverride.trim();
+  if (!homeDir && Bun.env.XDG_CONFIG_HOME?.trim()) return Bun.env.XDG_CONFIG_HOME.trim();
+  return joinPath(homeDir ?? Bun.env.HOME ?? "/tmp", ".config");
+}
+
 /**
  * Returns the directory containing `dist/openscribe-inputd`, `shell/`, `assets/icons/`, and `scripts/`.
  * - In dev/source mode: the repository root.
- * - In compiled single-executable mode: a single fixed runtime folder (`~/.local/share/openscribe/runtime`)
- *   updated in place whenever the binary version changes (never accumulates old version directories).
+ * - In compiled single-executable mode: a single fixed folder (`~/.local/share/openscribe/runtime`)
+ *   updated in place whenever the binary version changes (never accumulates old versions).
  */
 export function getAppRoot(homeDir?: string): string {
-  if (!isCompiledBinary()) return SOURCE_ROOT;
-  return joinPath(getDataHome(homeDir), "openscribe", "runtime");
+  return isCompiledBinary() ? joinPath(getDataHome(homeDir), "openscribe", "runtime") : SOURCE_ROOT;
 }
 
 /**
  * Materializes embedded sidecar helpers into `getAppRoot()` when running as a compiled
- * single executable. Overwrites files in place so GNOME OSD symlinks stay valid across
- * updates and zero old versions accumulate on disk.
+ * single executable. Updates files in place so GNOME OSD symlinks stay valid across upgrades.
  */
 export async function ensureRuntimeAssets(homeDir?: string): Promise<string> {
   const root = getAppRoot(homeDir);
   if (!embeddedAssets) return root;
-
   if (!homeDir && runtimeReadyPromise) return runtimeReadyPromise;
 
   const task = (async () => {
@@ -67,26 +72,19 @@ export async function ensureRuntimeAssets(homeDir?: string): Promise<string> {
     const inputdPath = joinPath(root, "dist", "openscribe-inputd");
 
     const currentStamp = await Bun.file(stampPath).text().then((s) => s.trim(), () => "");
-    if (currentStamp === stamp && (await Bun.file(inputdPath).exists())) {
-      return root;
-    }
+    if (currentStamp === stamp && (await Bun.file(inputdPath).exists())) return root;
 
     const execPaths: string[] = [];
     for (const asset of assets) {
       const target = joinPath(root, asset.relPath);
-      const bytes = await Bun.file(asset.embeddedPath).arrayBuffer();
-      await Bun.write(target, bytes, {
+      await Bun.write(target, await Bun.file(asset.embeddedPath).arrayBuffer(), {
         createPath: true,
         mode: asset.executable ? 0o755 : 0o644,
       });
       if (asset.executable) execPaths.push(target);
     }
 
-    if (execPaths.length > 0) {
-      await $`chmod 755 ${execPaths}`.nothrow().quiet();
-    }
-
-    // Write stamp last so an interrupted extraction self-heals on next start.
+    if (execPaths.length > 0) await $`chmod 755 ${execPaths}`.nothrow().quiet();
     await Bun.write(stampPath, stamp + "\n", { createPath: true });
     return root;
   })();
@@ -96,8 +94,8 @@ export async function ensureRuntimeAssets(homeDir?: string): Promise<string> {
 }
 
 /**
- * Registers desktop entry, hicolor SVG icon, `openscribe-ctl` shim, and optional autostart.
- * Works identically for standalone compiled binaries and source installs.
+ * Registers desktop entry, hicolor SVG icon, `openscribe-ctl` shim, repairs any stale
+ * GNOME OSD symlink across binary <-> source migrations, and optionally enables autostart.
  */
 export async function installDesktopIntegration(options?: {
   autostart?: boolean;
@@ -106,10 +104,8 @@ export async function installDesktopIntegration(options?: {
   binPath?: string;
 }): Promise<{ binPath: string; runtimeRoot: string }> {
   const homeDir = options?.homeDir ?? Bun.env.HOME ?? "/tmp";
-  const dataHome = options?.homeDir
-    ? joinPath(homeDir, ".local", "share")
-    : getDataHome(homeDir);
-  const configHome = options?.configHome ?? (Bun.env.XDG_CONFIG_HOME?.trim() || joinPath(homeDir, ".config"));
+  const dataHome = getDataHome(options?.homeDir);
+  const configHome = getConfigHome(options?.homeDir, options?.configHome);
   const binDir = joinPath(homeDir, ".local", "bin");
   const appsDir = joinPath(dataHome, "applications");
   const iconsDir = joinPath(dataHome, "icons", "hicolor", "scalable", "apps");
@@ -117,24 +113,20 @@ export async function installDesktopIntegration(options?: {
   const runtimeRoot = await ensureRuntimeAssets(options?.homeDir);
   const defaultBin = joinPath(binDir, "openscribe");
   const binPath =
-    options?.binPath ??
-    ((await Bun.file(defaultBin).exists()) ? defaultBin : process.execPath);
+    options?.binPath ?? ((await Bun.file(defaultBin).exists()) ? defaultBin : process.execPath);
 
-  // Thin `openscribe-ctl` shim delegating to `openscribe ctl` (zero duplicate binary).
   const ctlShim = joinPath(binDir, "openscribe-ctl");
-  await Bun.write(
-    ctlShim,
-    `#!/usr/bin/env bash\nset -euo pipefail\nexec "${binPath}" ctl "$@"\n`,
-    { createPath: true, mode: 0o755 },
-  );
+  await Bun.write(ctlShim, `#!/usr/bin/env bash\nset -euo pipefail\nexec "${binPath}" ctl "$@"\n`, {
+    createPath: true,
+    mode: 0o755,
+  });
   await $`chmod 755 ${ctlShim}`.nothrow().quiet();
 
-  // Install scalable SVG logo into FreeDesktop hicolor icon theme.
   const iconSrc = joinPath(runtimeRoot, "assets", "icons", "openscribe.svg");
-  const iconDst = joinPath(iconsDir, "openscribe.svg");
-  await Bun.write(iconDst, await Bun.file(iconSrc).arrayBuffer(), { createPath: true });
+  await Bun.write(joinPath(iconsDir, "openscribe.svg"), await Bun.file(iconSrc).arrayBuffer(), {
+    createPath: true,
+  });
 
-  // Write FreeDesktop-validated .desktop launcher.
   const desktopEntry = [
     "[Desktop Entry]",
     "Type=Application",
@@ -153,6 +145,11 @@ export async function installDesktopIntegration(options?: {
   ].join("\n");
   await Bun.write(joinPath(appsDir, "openscribe.desktop"), desktopEntry, { createPath: true });
 
+  // Heal existing GNOME OSD symlink if user migrated between --from-source and single binary.
+  const osdLink = joinPath(dataHome, "gnome-shell", "extensions", GNOME_EXT_UUID);
+  const osdSrc = joinPath(runtimeRoot, "shell", "gnome-osd");
+  await $`if [ -L ${osdLink} ]; then ln -sfn ${osdSrc} ${osdLink}; fi`.nothrow().quiet();
+
   const updateDb = Bun.which("update-desktop-database");
   if (updateDb) await runCommand([updateDb, appsDir]).catch(() => {});
   const updateIcons = Bun.which("gtk-update-icon-cache");
@@ -161,19 +158,8 @@ export async function installDesktopIntegration(options?: {
   }
 
   if (options?.autostart) {
-    const autostartPath = joinPath(configHome, "autostart", "openscribe.desktop");
-    const autostartEntry = [
-      "[Desktop Entry]",
-      "Type=Application",
-      "Name=OpenScribe",
-      "Comment=Speech-to-text dictation daemon",
-      `Exec=${binPath}`,
-      "Icon=openscribe",
-      "Terminal=false",
-      "X-GNOME-Autostart-enabled=true",
-      "",
-    ].join("\n");
-    await Bun.write(autostartPath, autostartEntry, { createPath: true });
+    const { SetupManager } = await import("./setup.ts");
+    await new SetupManager({ homeDir, configHome }).setAutostart(true, binPath);
   }
 
   return { binPath, runtimeRoot };

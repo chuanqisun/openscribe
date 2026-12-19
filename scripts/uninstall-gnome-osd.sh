@@ -2,7 +2,8 @@
 set -euo pipefail
 
 UUID="openscribe-osd@openscribe.dev"
-TARGET="${HOME}/.local/share/gnome-shell/extensions/${UUID}"
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+TARGET="${DATA_HOME}/gnome-shell/extensions/${UUID}"
 
 gnome-extensions disable "${UUID}" 2>/dev/null || true
 if [[ -L "${TARGET}" || -d "${TARGET}" ]]; then
