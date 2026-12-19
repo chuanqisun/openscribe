@@ -22,6 +22,7 @@ interface ActiveSession {
   id: number;
   mode: TriggerMode;
   startedAt: number;
+  commitRequestedAt: number | null;
   capture: AudioCaptureSession;
   pushStream: PushStreamHandle;
   abortController: AbortController;
@@ -47,6 +48,7 @@ function emptyMetrics(): DictationMetrics {
   return {
     connectMs: null,
     flushToCommitMs: null,
+    endToFinalMs: null,
     durationMs: 0,
     bytesCaptured: 0,
     bytesTransmitted: 0,
@@ -198,6 +200,7 @@ export class OpenScribeController {
     this.lastTranscript = "";
     this.interimText = "";
     this.lastError = null;
+    this.metrics.endToFinalMs = null;
     this.emitSnapshot();
   }
 
@@ -318,6 +321,7 @@ export class OpenScribeController {
       id: sessionId,
       mode,
       startedAt: performance.now(),
+      commitRequestedAt: null,
       capture,
       pushStream,
       abortController,
@@ -414,9 +418,15 @@ export class OpenScribeController {
 
         if (abortController.signal.aborted || !lastResult) return;
 
+        const endToFinalMs =
+          session.commitRequestedAt !== null
+            ? Math.max(0, Math.round(performance.now() - session.commitRequestedAt))
+            : lastResult.flushToCommitMs;
+
         Object.assign(this.metrics, {
           connectMs: lastResult.connectMs,
           flushToCommitMs: lastResult.flushToCommitMs,
+          endToFinalMs,
           bytesTransmitted: lastResult.bytesTransmitted,
           chunksSent: lastResult.chunksSent,
         });
@@ -434,7 +444,7 @@ export class OpenScribeController {
         this.log(
           "info",
           this.lastTranscript
-            ? `Committed (${this.lastTranscript.length} chars, connect=${lastResult.connectMs ?? "?"}ms, commit=${lastResult.flushToCommitMs ?? "?"}ms)`
+            ? `Committed (${this.lastTranscript.length} chars, latency=${endToFinalMs ?? "?"}ms, connect=${lastResult.connectMs ?? "?"}ms)`
             : "Session completed with empty transcript.",
         );
       } catch (err) {
@@ -458,6 +468,7 @@ export class OpenScribeController {
     const session = this.activeSession;
     if (!session || session.committing) return;
     session.committing = true;
+    session.commitRequestedAt = performance.now();
 
     const tailMs = Math.max(0, Math.min(250, this.config.audio.trailingTailMs));
     if (tailMs > 0) await Bun.sleep(tailMs);

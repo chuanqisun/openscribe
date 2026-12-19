@@ -192,14 +192,18 @@ describe("OpenScribeController live segment flushing", () => {
     expect(committedSeqs).toEqual([1, 2]);
 
     // Now user presses Escape -> commits final Turn 3 and stops cleanly
-    finishSecondStream();
     controller.dispatch({ type: "stop_key" });
+    await Bun.sleep(35);
+    finishSecondStream();
     await Bun.sleep(40);
 
     expect(controller.getSnapshot().state).toBe("idle");
     expect(captureStops).toBe(1);
     expect(typedCalls).toEqual(["Turn one.", " Turn two.", " Turn three."]);
     expect(committedSeqs).toEqual([1, 2, 3]);
+    expect(controller.getSnapshot().metrics.endToFinalMs).toBeGreaterThanOrEqual(25);
+    controller.clearTranscript();
+    expect(controller.getSnapshot().metrics.endToFinalMs).toBeNull();
     controller.shutdown();
   });
 

@@ -151,12 +151,11 @@ input::placeholder { color: #707070; }
 .muted { color: var(--muted); }
 .ok { color: var(--ok); }
 .warn { color: var(--warn); }
-.error {
-  color: #f27474;
+.error { color: #f27474; }
+.latency {
+  color: var(--muted);
   font-size: 11.5px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 

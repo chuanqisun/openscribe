@@ -107,6 +107,8 @@ export interface SecretStatus {
 export interface DictationMetrics {
   connectMs: number | null;
   flushToCommitMs: number | null;
+  /** Wall-clock ms from end of listening (hotkey release / Escape) to arrival of final transcript. */
+  endToFinalMs: number | null;
   durationMs: number;
   bytesCaptured: number;
   bytesTransmitted: number;

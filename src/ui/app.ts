@@ -21,7 +21,7 @@ const rmsBar = $<HTMLDivElement>("rms-bar");
 const transcriptWrap = $<HTMLDivElement>("transcript-wrap");
 const transcriptBackdrop = $<HTMLDivElement>("transcript-backdrop");
 const transcriptBox = $<HTMLTextAreaElement>("transcript-box");
-const errorText = $<HTMLSpanElement>("error-text");
+const latencyText = $<HTMLSpanElement>("latency-text");
 const copyTextBtn = $<HTMLButtonElement>("copy-text-btn");
 const clearTextBtn = $<HTMLButtonElement>("clear-text-btn");
 const pttBtn = $<HTMLButtonElement>("ptt-btn");
@@ -78,6 +78,7 @@ let wasActive = false;
 let pttPointerHeld = false;
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 let activeWs: WebSocket | null = null;
+let lastBootErr = "";
 
 const setText = (node: HTMLElement, v: string) => {
   if (node.textContent !== v) node.textContent = v;
@@ -251,9 +252,14 @@ function renderState(snap: StateSnapshot): void {
   const key = (currentConfig?.hotkey.key ?? "v").toUpperCase();
   transcriptBox.placeholder = `Hold ${mod[0]!.toUpperCase()}${mod.slice(1)}+${key} to dictate`;
 
-  const nextErr = snap.lastError ?? "";
-  setText(errorText, nextErr);
-  if (errorText.title !== nextErr) errorText.title = nextErr;
+  const latencyMs = snap.metrics.endToFinalMs;
+  const nextLatency = latencyMs !== null ? `Latency: ${latencyMs} ms` : "";
+  setText(latencyText, nextLatency);
+  const nextTitle =
+    latencyMs !== null
+      ? `End of listening to final transcript${snap.metrics.connectMs !== null ? ` (connect: ${snap.metrics.connectMs} ms)` : ""}`
+      : "";
+  if (latencyText.title !== nextTitle) latencyText.title = nextTitle;
 
   const isFocused = document.activeElement === transcriptBox;
   let sel = isFocused
@@ -540,10 +546,15 @@ async function boot(): Promise<void> {
     renderState(state);
     renderSetup(setup);
     logs.logs.forEach(appendLog);
+    lastBootErr = "";
     await loadDevices();
     connectWs();
   } catch (err) {
-    errorText.textContent = `Connecting to daemon... (${err instanceof Error ? err.message : "offline"})`;
+    const msg = `Connecting to daemon... (${err instanceof Error ? err.message : "offline"})`;
+    if (msg !== lastBootErr) {
+      lastBootErr = msg;
+      appendLog({ ts: Date.now(), level: "error", message: msg });
+    }
     setTimeout(() => void boot(), 1200);
   }
 }
