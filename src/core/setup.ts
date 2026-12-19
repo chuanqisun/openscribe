@@ -1,29 +1,39 @@
 import { joinPath, pathExists, runCommand } from "./paths.ts";
+import { getAppRoot, getEmbeddedVersion, isCompiledBinary } from "./runtime.ts";
 import type { InputdStatus, SetupStatus } from "./types.ts";
 
-const ROOT_DIR = joinPath(import.meta.dir, "..", "..");
 const UDEV_RULE_PATH = "/etc/udev/rules.d/70-openscribe.rules";
 const GNOME_EXT_UUID = "openscribe-osd@openscribe.dev";
 const REPO_URL = "https://github.com/chuanqisun/openscribe";
 
 let cachedVersion: string | null = null;
 
-async function resolveAppVersion(): Promise<string> {
+/** Formats `git describe --tags --long --always` compactly with tag + short commit ID. */
+export function formatGitDescribe(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "dev";
+  const match = trimmed.match(/^(.+)-(\d+)-g([0-9a-f]+)$/);
+  if (!match) return trimmed;
+  const [, tag, dist, sha] = match;
+  return dist === "0" ? `${tag} (${sha})` : `${tag}+${dist} (${sha})`;
+}
+
+export async function resolveAppVersion(): Promise<string> {
   if (cachedVersion !== null) return cachedVersion;
+  const embedded = getEmbeddedVersion();
+  if (embedded) {
+    cachedVersion = embedded;
+    return cachedVersion;
+  }
   const gitBin = Bun.which("git");
   if (gitBin) {
-    const res = await runCommand([gitBin, "-C", ROOT_DIR, "rev-parse", "--short", "HEAD"]);
+    const res = await runCommand([gitBin, "-C", getAppRoot(), "describe", "--tags", "--long", "--always"]);
     if (res.ok && res.stdout) {
-      cachedVersion = res.stdout;
+      cachedVersion = formatGitDescribe(res.stdout);
       return cachedVersion;
     }
   }
-  try {
-    const pkg = (await Bun.file(joinPath(ROOT_DIR, "package.json")).json()) as { version?: string };
-    cachedVersion = pkg.version || "dev";
-  } catch {
-    cachedVersion = "dev";
-  }
+  cachedVersion = "dev";
   return cachedVersion;
 }
 
@@ -65,10 +75,13 @@ export class SetupManager {
       return { message: "Disabled start on login." };
     }
 
+    const rootDir = getAppRoot();
     const installedBin = joinPath(this.homeDir, ".local", "bin", "openscribe");
     const execLine = (await Bun.file(installedBin).exists())
       ? installedBin
-      : `${process.execPath} ${joinPath(ROOT_DIR, "src", "daemon.ts")}`;
+      : isCompiledBinary()
+        ? process.execPath
+        : `${process.execPath} ${joinPath(rootDir, "src", "daemon.ts")}`;
     const installedIcon = joinPath(
       this.homeDir,
       ".local",
@@ -81,7 +94,7 @@ export class SetupManager {
     );
     const iconValue = (await Bun.file(installedIcon).exists())
       ? "openscribe"
-      : joinPath(ROOT_DIR, "assets", "icons", "openscribe.svg");
+      : joinPath(rootDir, "assets", "icons", "openscribe.svg");
 
     const entry = [
       "[Desktop Entry]",
@@ -161,9 +174,9 @@ export class SetupManager {
   private async runPrivilegedScript(scriptName: string, onRescan?: () => void): Promise<void> {
     const pkexec = Bun.which("pkexec");
     if (!pkexec) {
-      throw new Error(`pkexec not found; run ./scripts/${scriptName} in a terminal.`);
+      throw new Error(`pkexec not found; run ${joinPath(getAppRoot(), "scripts", scriptName)} in a terminal.`);
     }
-    const res = await runCommand([pkexec, joinPath(ROOT_DIR, "scripts", scriptName)]);
+    const res = await runCommand([pkexec, joinPath(getAppRoot(), "scripts", scriptName)]);
     if (!res.ok) {
       if (res.code === 126 || res.code === 127) throw new Error("Authorization dismissed.");
       throw new Error(res.stderr || res.stdout || `${scriptName} failed (exit ${res.code})`);
@@ -183,7 +196,7 @@ export class SetupManager {
   }
 
   async installGnomeOsd(): Promise<{ message: string }> {
-    const res = await runCommand([joinPath(ROOT_DIR, "scripts", "install-gnome-osd.sh")]);
+    const res = await runCommand([joinPath(getAppRoot(), "scripts", "install-gnome-osd.sh")]);
     if (!res.ok) {
       throw new Error(res.stderr || res.stdout || `install-gnome-osd.sh failed (exit ${res.code})`);
     }
@@ -195,7 +208,7 @@ export class SetupManager {
   }
 
   async uninstallGnomeOsd(): Promise<{ message: string }> {
-    const res = await runCommand([joinPath(ROOT_DIR, "scripts", "uninstall-gnome-osd.sh")]);
+    const res = await runCommand([joinPath(getAppRoot(), "scripts", "uninstall-gnome-osd.sh")]);
     if (!res.ok) {
       throw new Error(res.stderr || res.stdout || `uninstall-gnome-osd.sh failed (exit ${res.code})`);
     }

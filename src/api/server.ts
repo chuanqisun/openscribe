@@ -2,6 +2,7 @@ import type { ServerWebSocket } from "bun";
 import { getRuntimeDir } from "../core/config.ts";
 import type { OpenScribeController } from "../core/controller.ts";
 import { joinPath, writePrivateFile } from "../core/paths.ts";
+import { isCompiledBinary } from "../core/runtime.ts";
 import { SetupManager } from "../core/setup.ts";
 import type { HotkeyInputEvent, OpenScribeConfig } from "../core/types.ts";
 import uiHtml from "../ui/index.html";
@@ -148,7 +149,7 @@ export async function startApiServer(options: {
   const server = Bun.serve<WsClientData>({
     hostname: "127.0.0.1",
     port: options.port,
-    development: Bun.env.NODE_ENV !== "production",
+    development: !isCompiledBinary() && Bun.env.NODE_ENV !== "production",
     routes: { "/": uiHtml },
     async fetch(req, srv) {
       const url = new URL(req.url);

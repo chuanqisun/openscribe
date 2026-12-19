@@ -211,7 +211,7 @@ function renderSetup(setup: SetupStatus): void {
 
   autostartCheck.checked = Boolean(setup.autostart.enabled);
   setText(appVersion, setup.app.version);
-  appVersion.title = `OpenScribe commit ${setup.app.version}`;
+  appVersion.title = `OpenScribe ${setup.app.version}`;
   if (repoLink.href !== setup.app.repoUrl) repoLink.href = setup.app.repoUrl;
 }
 

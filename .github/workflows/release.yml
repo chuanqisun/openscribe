@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag name to publish (defaults to current ref name)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dev types
+        run: bun install --frozen-lockfile
+
+      - name: Run tests & typecheck
+        run: |
+          bun test
+          bunx tsc --noEmit
+
+      - name: Build single-executable release tarball
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          chmod +x scripts/build-release.sh
+          if [[ -n "${INPUT_TAG}" ]]; then
+            SHORT_SHA="$(git rev-parse --short HEAD)"
+            OPENSCRIBE_VERSION="${INPUT_TAG} (${SHORT_SHA})" ./scripts/build-release.sh --tarball
+          else
+            ./scripts/build-release.sh --tarball
+          fi
+
+      - name: Smoke-test standalone binary outside repo
+        run: |
+          TMP_HOME="$(mktemp -d)"
+          TMP_BIN="$(mktemp -d)"
+          tar -xzf "dist/openscribe-linux-${{ matrix.arch }}.tar.gz" -C "${TMP_BIN}"
+          (
+            cd /tmp
+            HOME="${TMP_HOME}" "${TMP_BIN}/openscribe" --version
+            HOME="${TMP_HOME}" "${TMP_BIN}/openscribe" ctl --help >/dev/null
+            HOME="${TMP_HOME}" "${TMP_BIN}/openscribe" install --autostart
+          )
+          test -x "${TMP_HOME}/.local/share/openscribe/runtime/dist/openscribe-inputd"
+          test -f "${TMP_HOME}/.local/share/applications/openscribe.desktop"
+          test -f "${TMP_HOME}/.local/share/icons/hicolor/scalable/apps/openscribe.svg"
+          test -f "${TMP_HOME}/.config/autostart/openscribe.desktop"
+          rm -rf "${TMP_HOME}" "${TMP_BIN}"
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openscribe-linux-${{ matrix.arch }}
+          path: dist/openscribe-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          sha256sum openscribe-linux-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          NOTES_FILE="$(mktemp)"
+
+          # Extract matching `## <TAG>` section from CHANGELOG.md when present
+          if [[ -f CHANGELOG.md ]]; then
+            awk -v tag="${TAG}" '
+              $0 ~ "^## " tag "([[:space:]]|$)" { in_sec=1; next }
+              /^## / && in_sec { exit }
+              in_sec { print }
+            ' CHANGELOG.md | sed -e '/./,$!d' > "${NOTES_FILE}" || true
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+          elif [[ -s "${NOTES_FILE}" ]]; then
+            gh release create "${TAG}" release-assets/* \
+              --title "OpenScribe ${TAG}" \
+              --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "OpenScribe ${TAG}" \
+              --generate-notes
+          fi
+          rm -f "${NOTES_FILE}"

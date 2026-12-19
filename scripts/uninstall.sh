@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# OpenScribe uninstaller.
+# OpenScribe uninstaller (works for both single-binary and --from-source installs).
 # Pass --purge to also remove user configuration in ~/.config/openscribe.
 
 DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
@@ -36,6 +36,17 @@ if [[ -x "${BIN_DIR}/openscribe-ctl" ]]; then
 fi
 pkill -f "${APP_DIR}/src/daemon.ts" >/dev/null 2>&1 || true
 pkill -f "${APP_DIR}/dist/openscribe-inputd" >/dev/null 2>&1 || true
+pkill -f "${APP_DIR}/runtime/dist/openscribe-inputd" >/dev/null 2>&1 || true
+if [[ -e "${BIN_DIR}/openscribe" ]]; then
+  BIN_REAL="$(readlink -f "${BIN_DIR}/openscribe" 2>/dev/null || true)"
+  for p in /proc/[0-9]*/exe; do
+    if [[ "$(readlink -f "${p}" 2>/dev/null || true)" == "${BIN_REAL}" ]]; then
+      PID="${p#/proc/}"
+      PID="${PID%/exe}"
+      kill "${PID}" >/dev/null 2>&1 || true
+    fi
+  done
+fi
 
 # Remove GNOME Shell OSD extension if installed
 if command -v gnome-extensions >/dev/null 2>&1; then
@@ -49,8 +60,14 @@ fi
 # Remove udev keyboard access rule if installed
 if [[ -f /etc/udev/rules.d/70-openscribe.rules || -f /etc/udev/rules.d/99-openscribe.rules ]]; then
   echo "Removing OpenScribe udev rule (requires authorization)..."
-  UNINSTALL_UDEV="${APP_DIR}/scripts/uninstall-input-access.sh"
-  if [[ -x "${UNINSTALL_UDEV}" ]]; then
+  UNINSTALL_UDEV=""
+  for cand in "${APP_DIR}/runtime/scripts/uninstall-input-access.sh" "${APP_DIR}/scripts/uninstall-input-access.sh"; do
+    if [[ -x "${cand}" ]]; then
+      UNINSTALL_UDEV="${cand}"
+      break
+    fi
+  done
+  if [[ -n "${UNINSTALL_UDEV}" ]]; then
     if [[ -t 0 ]] && command -v sudo >/dev/null 2>&1; then
       "${UNINSTALL_UDEV}" || echo "Warning: Could not remove udev rule automatically." >&2
     elif command -v pkexec >/dev/null 2>&1; then
@@ -63,7 +80,7 @@ if [[ -f /etc/udev/rules.d/70-openscribe.rules || -f /etc/udev/rules.d/99-opensc
   fi
 fi
 
-# Remove launchers & desktop entries
+# Remove binaries, shims, desktop entries & icons
 rm -f "${BIN_DIR}/openscribe" \
       "${BIN_DIR}/openscribe-ctl" \
       "${APPS_DIR}/openscribe.desktop" \

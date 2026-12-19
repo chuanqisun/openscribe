@@ -6,7 +6,7 @@ import { DEFAULT_CONFIG } from "../src/core/config.ts";
 import { OpenScribeController } from "../src/core/controller.ts";
 import { joinPath } from "../src/core/paths.ts";
 import { SecretStore } from "../src/core/secrets.ts";
-import { SetupManager } from "../src/core/setup.ts";
+import { SetupManager, formatGitDescribe } from "../src/core/setup.ts";
 import type { InputBackend } from "../src/input/backend.ts";
 import type { SttProvider } from "../src/stt/provider.ts";
 
@@ -440,8 +440,11 @@ describe("OpenScribeController live segment flushing", () => {
       expect(await Bun.file(mgr.getAutostartPath()).exists()).toBe(false);
 
       const status = await mgr.getStatus({ connected: false, grabbedNames: [], deniedNames: [] });
-      expect(status.app.version).toMatch(/^[0-9a-f]{7,}$/);
+      expect(status.app.version).toMatch(/^(.+ \([0-9a-f]{7,}\)|[0-9a-f]{7,})$/);
       expect(status.app.repoUrl).toBe("https://github.com/chuanqisun/openscribe");
+      expect(formatGitDescribe("v1.0.0-0-g70c975b")).toBe("v1.0.0 (70c975b)");
+      expect(formatGitDescribe("v1.0.0-3-g70c975b")).toBe("v1.0.0+3 (70c975b)");
+      expect(formatGitDescribe("70c975b")).toBe("70c975b");
     } finally {
       await $`rm -rf ${tmpHome}`.nothrow().quiet();
     }

@@ -10,6 +10,9 @@ Zero runtime npm packages, zero `node:*` imports, zero `systemd` units — runs 
 # Run automated test suite (state machine, ElevenLabs WS, speaker lock, live PipeWire, keyring)
 bun test
 
+# Type-check all TypeScript sources & tests
+bunx tsc --noEmit
+
 # Start daemon + tray + auto-built inputd + Mini UI (live <50ms UI HMR)
 bun run dev
 
@@ -22,11 +25,42 @@ bun run dev:watch
 ```bash
 bun run start           # Daemon + tray + inputd (UI opens on-demand from tray)
 bun run start:headless  # Daemon only (no tray, no inputd)
-bun run build:inputd    # Compile 27 KB zero-dependency C99 dist/openscribe-inputd (<250ms)
+bun run build:inputd    # Compile 31 KB zero-dependency C99 dist/openscribe-inputd (<300ms)
+bun run build:release   # Compile self-contained single executable dist/openscribe
 bun run reload:osd      # Hot-reload shell/gnome-osd/osd.js + stylesheet.css (<100ms)
 bun run ctl status      # Inspect live daemon & grabbed keyboards
 bun run ctl devices     # List probed audio devices
 bun run ctl open-ui     # Open/focus single-instance Mini UI window
+```
+
+## Release Workflow (Single-Executable GitHub Releases)
+
+Tagged commits (`v*`) automatically trigger [.github/workflows/release.yml](../.github/workflows/release.yml) to build and publish standalone Linux single executables for both `linux-x64` (`ubuntu-latest`) and `linux-arm64` (`ubuntu-24.04-arm`).
+
+### Cutting a Release
+
+1. Add a `## vX.Y.Z` section to [CHANGELOG.md](../CHANGELOG.md) (the release workflow extracts this section automatically for the GitHub Release notes, falling back to auto-generated notes if omitted).
+2. Commit your changes, tag the commit, and push the tag:
+   ```bash
+   git tag v1.0.0
+   git push origin master --tags
+   ```
+3. GitHub Actions (`Release` workflow) will:
+   - Run `bun test` and `bunx tsc --noEmit` on both `x64` and `arm64`.
+   - Build native `dist/openscribe-inputd` + compile `src/release-entry.ts` via `scripts/build-release.sh --tarball`, embedding all runtime assets (`openscribe-inputd`, `shell/*.gjs`, `shell/gnome-osd/*`, `assets/icons/*.svg`, `scripts/*.sh`) and baking `vX.Y.Z (<short-sha>)` into `--version` and the Mini UI footer.
+   - Smoke-test each extracted single binary from `/tmp` in an isolated `HOME`.
+   - Generate `SHA256SUMS.txt` and publish `openscribe-linux-x64.tar.gz`, `openscribe-linux-arm64.tar.gz`, and `SHA256SUMS.txt` to the GitHub Release.
+4. You can also re-run or trigger a release manually via **Actions → Release → Run workflow** (`workflow_dispatch`).
+
+### Building & Testing a Single Executable Locally
+
+```bash
+# Build dist/openscribe + dist/openscribe-linux-<arch>.tar.gz for this machine
+OPENSCRIBE_VERSION="v1.0.0 ($(git rev-parse --short HEAD))" ./scripts/build-release.sh --tarball
+
+# Verify standalone execution outside the repo
+./dist/openscribe --version
+./dist/openscribe ctl --help
 ```
 
 ## Standalone Setup Scripts
@@ -48,11 +82,20 @@ The Mini UI invokes these same scripts directly; you can also run them from a te
 
 ## Testing the User Installer Locally
 
-You can test `scripts/install.sh` and `scripts/uninstall.sh` safely in an isolated temporary `HOME` without touching your real `~/.local`:
+You can test both the single-binary release path and `--from-source` safely in an isolated temporary `HOME` without touching your real `~/.local` or `~/.config`:
 
 ```bash
+# Test --from-source install & uninstall
 TMP_HOME="$(mktemp -d)"
-HOME="$TMP_HOME" OPENSCRIBE_REPO="$PWD" ./scripts/install.sh --autostart
+HOME="$TMP_HOME" OPENSCRIBE_REPO="$PWD" ./scripts/install.sh --from-source --autostart
+HOME="$TMP_HOME" ./scripts/uninstall.sh --purge
+rm -rf "$TMP_HOME"
+
+# Test single-binary release install against a locally built tarball
+./scripts/build-release.sh --tarball
+TMP_HOME="$(mktemp -d)"
+HOME="$TMP_HOME" OPENSCRIBE_BINARY_URL="file://$PWD/dist/openscribe-linux-x64.tar.gz" \
+  ./scripts/install.sh --autostart
 HOME="$TMP_HOME" ./scripts/uninstall.sh --purge
 rm -rf "$TMP_HOME"
 ```

@@ -5,27 +5,46 @@ import { loadConfig } from "./core/config.ts";
 import { OpenScribeController } from "./core/controller.ts";
 import { latestWords } from "./core/format.ts";
 import { createLineParser, joinPath, pathExists } from "./core/paths.ts";
+import {
+  ensureRuntimeAssets,
+  getAppRoot,
+  installDesktopIntegration,
+  isCompiledBinary,
+} from "./core/runtime.ts";
 import { SecretStore } from "./core/secrets.ts";
+import { resolveAppVersion } from "./core/setup.ts";
 import { isActiveDictationState } from "./core/types.ts";
+import { runCtl } from "./ctl.ts";
 import { InputdClient, resolveInputdSocketPath } from "./input/inputd-client.ts";
 import { ElevenLabsScribeProvider } from "./stt/elevenlabs.ts";
 
-const ROOT_DIR = joinPath(import.meta.dir, "..");
-const argv = Bun.argv.slice(2);
-const args = new Set(argv);
-const openUiOnStart = args.has("--open-ui");
-const disableTray = args.has("--no-tray");
-const disableInputd = args.has("--no-inputd");
-const portFlagIdx = argv.indexOf("--port");
-const portOverride = portFlagIdx >= 0 && argv[portFlagIdx + 1] ? Number(argv[portFlagIdx + 1]) : null;
+const CLI_HELP = `OpenScribe — Lightweight Linux Wayland speech-to-text dictation
+
+Usage:
+  openscribe [options]            Start daemon (or raise UI if already running)
+  openscribe ctl <command>        Control a running daemon (status, open-ui, quit, ...)
+  openscribe install [--autostart] Register app menu entry, icon, and runtime helpers
+  openscribe --version            Print version
+
+Options:
+  --open-ui                       Open Mini UI window immediately
+  --no-tray                       Disable system tray icon
+  --no-inputd                     Disable native keyboard hotkey daemon
+  --port <port>                   Override HTTP/UI port
+`;
 
 let webviewProc: ReturnType<typeof Bun.spawn> | null = null;
 let trayProc: ReturnType<typeof Bun.spawn> | null = null;
 let inputdProc: ReturnType<typeof Bun.spawn> | null = null;
 
 async function ensureInputdBinary(): Promise<string | null> {
-  const binPath = joinPath(ROOT_DIR, "dist", "openscribe-inputd");
-  const srcPath = joinPath(ROOT_DIR, "native", "inputd", "openscribe-inputd.c");
+  const rootDir = getAppRoot();
+  const binPath = joinPath(rootDir, "dist", "openscribe-inputd");
+  if (isCompiledBinary()) {
+    return (await Bun.file(binPath).exists()) ? binPath : null;
+  }
+
+  const srcPath = joinPath(rootDir, "native", "inputd", "openscribe-inputd.c");
   const [binStat, srcStat] = await Promise.all([
     Bun.file(binPath).stat().catch(() => null),
     Bun.file(srcPath).stat().catch(() => null),
@@ -39,11 +58,11 @@ async function ensureInputdBinary(): Promise<string | null> {
   if (!gcc || !srcStat) return binStat ? binPath : null;
 
   console.log("[openscribe] Building native input helper (dist/openscribe-inputd)...");
-  const distDir = joinPath(ROOT_DIR, "dist");
-  const build = Bun.spawnSync(["sh", "-c", `mkdir -p "$1" && "$2" -O2 -Wall -Wextra -o "$3" "$4"`, "--", distDir, gcc, binPath, srcPath], {
-    stdout: "inherit",
-    stderr: "inherit",
-  });
+  const distDir = joinPath(rootDir, "dist");
+  const build = Bun.spawnSync(
+    ["sh", "-c", `mkdir -p "$1" && "$2" -O2 -Wall -Wextra -o "$3" "$4"`, "--", distDir, gcc, binPath, srcPath],
+    { stdout: "inherit", stderr: "inherit" },
+  );
   return build.exitCode === 0 ? binPath : binStat ? binPath : null;
 }
 
@@ -60,7 +79,7 @@ async function isUnixSocketReachable(sockPath: string): Promise<boolean> {
   }
 }
 
-async function maybeSpawnInputd(socketPath: string): Promise<void> {
+async function maybeSpawnInputd(socketPath: string, disableInputd: boolean): Promise<void> {
   if (disableInputd) return;
   if (await isUnixSocketReachable(socketPath)) {
     console.log(`[openscribe] Using existing openscribe-inputd at ${socketPath}`);
@@ -81,7 +100,6 @@ async function maybeSpawnInputd(socketPath: string): Promise<void> {
     },
   });
 
-  // Poll readiness every 10ms (up to 500ms) so boot proceeds as soon as the socket binds.
   const deadline = performance.now() + 500;
   while (inputdProc && performance.now() < deadline) {
     if (await isUnixSocketReachable(socketPath)) return;
@@ -91,7 +109,7 @@ async function maybeSpawnInputd(socketPath: string): Promise<void> {
 
 async function spawnMiniUi(url: string, activationToken?: string): Promise<void> {
   const gjs = Bun.which("gjs");
-  const script = joinPath(ROOT_DIR, "shell", "webview.gjs");
+  const script = joinPath(getAppRoot(), "shell", "webview.gjs");
   if (!gjs || !(await Bun.file(script).exists())) {
     console.log(`[openscribe] Open Mini UI in your browser: ${url}`);
     return;
@@ -119,8 +137,9 @@ async function startTrayHelper(
   actions: { openUi: (activationToken?: string) => void; quit: () => void },
 ): Promise<() => void> {
   const gjs = Bun.which("gjs");
-  const script = joinPath(ROOT_DIR, "shell", "tray.gjs");
-  const iconDir = joinPath(ROOT_DIR, "assets", "icons");
+  const rootDir = getAppRoot();
+  const script = joinPath(rootDir, "shell", "tray.gjs");
+  const iconDir = joinPath(rootDir, "assets", "icons");
   if (!gjs || !(await Bun.file(script).exists())) return () => {};
 
   trayProc = Bun.spawn([gjs, "-m", script, iconDir], {
@@ -193,7 +212,33 @@ async function startTrayHelper(
   };
 }
 
-async function main(): Promise<void> {
+export async function runDaemonCli(argv = Bun.argv.slice(2)): Promise<void> {
+  const first = argv[0];
+  if (first === "-v" || first === "--version") {
+    console.log(await resolveAppVersion());
+    return;
+  }
+  if (first === "-h" || first === "--help") {
+    console.log(CLI_HELP);
+    return;
+  }
+  if (first === "ctl") {
+    await runCtl(argv.slice(1));
+    return;
+  }
+  if (first === "install") {
+    const autostart = argv.includes("--autostart");
+    await installDesktopIntegration({ autostart });
+    return;
+  }
+
+  const args = new Set(argv);
+  const openUiOnStart = args.has("--open-ui");
+  const disableTray = args.has("--no-tray");
+  const disableInputd = args.has("--no-inputd");
+  const portFlagIdx = argv.indexOf("--port");
+  const portOverride = portFlagIdx >= 0 && argv[portFlagIdx + 1] ? Number(argv[portFlagIdx + 1]) : null;
+
   const g = globalThis as { __openscribeCleanup?: () => Promise<void> };
   if (g.__openscribeCleanup) {
     await g.__openscribeCleanup().catch(() => {});
@@ -212,10 +257,12 @@ async function main(): Promise<void> {
     }
   }
 
+  await ensureRuntimeAssets();
+
   const config = await loadConfig();
   const socketPath = resolveInputdSocketPath(config.input.inputdSocket);
 
-  await maybeSpawnInputd(socketPath);
+  await maybeSpawnInputd(socketPath, disableInputd);
 
   const audioBackend = await probeAudioBackend(config.audio.backend);
   const secretStore = new SecretStore();
@@ -285,4 +332,6 @@ async function main(): Promise<void> {
   process.on("SIGTERM", () => void teardown(true));
 }
 
-void main();
+if (import.meta.main) {
+  void runDaemonCli();
+}

@@ -15,7 +15,7 @@ Lightweight speech-to-text dictation for Linux (Wayland & X11), powered by **Ele
 
 ## Install
 
-Requires `git`, `gcc`, and `gjs` (with WebKitGTK & PipeWire/PulseAudio/ALSA — preinstalled on Ubuntu GNOME). Bun is installed automatically if not already present. No `sudo` or `systemd` service is required.
+Downloads a self-contained single executable from GitHub Releases (`linux-x64` / `linux-arm64`) — no `git`, `gcc`, `bun`, `sudo`, or `systemd` required (uses preinstalled `gjs`, WebKitGTK, and PipeWire/PulseAudio/ALSA on Ubuntu GNOME).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/chuanqisun/openscribe/master/scripts/install.sh | bash
@@ -27,7 +27,7 @@ To also start OpenScribe automatically in the tray on login:
 curl -fsSL https://raw.githubusercontent.com/chuanqisun/openscribe/master/scripts/install.sh | bash -s -- --autostart
 ```
 
-Re-running the install command updates OpenScribe in place.
+Re-running the install command updates OpenScribe in place while preserving your settings and API key (and restarts the running daemon automatically). Pass `--from-source` to install directly from `master` using `git`, `gcc`, and `bun`.
 
 _(Optional)_ For crisp Wayland fractional scaling with GTK 4 + Libadwaita + WebKit 6.0 on Ubuntu:
 
