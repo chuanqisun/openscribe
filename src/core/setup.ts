@@ -47,7 +47,19 @@ export class SetupManager {
     const execLine = (await Bun.file(installedBin).exists())
       ? installedBin
       : `${process.execPath} ${joinPath(ROOT_DIR, "src", "daemon.ts")}`;
-    const iconPath = joinPath(ROOT_DIR, "assets", "icons", "openscribe-idle.svg");
+    const installedIcon = joinPath(
+      this.homeDir,
+      ".local",
+      "share",
+      "icons",
+      "hicolor",
+      "scalable",
+      "apps",
+      "openscribe.svg",
+    );
+    const iconValue = (await Bun.file(installedIcon).exists())
+      ? "openscribe"
+      : joinPath(ROOT_DIR, "assets", "icons", "openscribe.svg");
 
     const entry = [
       "[Desktop Entry]",
@@ -55,7 +67,7 @@ export class SetupManager {
       "Name=OpenScribe",
       "Comment=Speech-to-text dictation daemon",
       `Exec=${execLine}`,
-      `Icon=${iconPath}`,
+      `Icon=${iconValue}`,
       "Terminal=false",
       "X-GNOME-Autostart-enabled=true",
       "",

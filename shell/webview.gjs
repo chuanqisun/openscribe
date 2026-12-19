@@ -33,6 +33,7 @@ if (WebKit6) {
     const win = new Adw.ApplicationWindow({
       application: app,
       title: "OpenScribe",
+      icon_name: "openscribe",
       default_width: 390,
       default_height: 440,
     });
@@ -63,6 +64,7 @@ if (WebKit6) {
     const win = new Gtk.ApplicationWindow({
       application: app,
       title: "OpenScribe",
+      icon_name: "openscribe",
       default_width: 390,
       default_height: 440,
     });

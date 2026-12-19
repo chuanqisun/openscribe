@@ -10,6 +10,7 @@ RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
 APP_DIR="${OPENSCRIBE_DIR:-${DATA_HOME}/openscribe}"
 BIN_DIR="${HOME}/.local/bin"
 APPS_DIR="${DATA_HOME}/applications"
+ICONS_DIR="${DATA_HOME}/icons/hicolor/scalable/apps"
 AUTOSTART_DIR="${CONFIG_HOME}/autostart"
 GNOME_EXT_UUID="openscribe-osd@openscribe.dev"
 GNOME_EXT_TARGET="${DATA_HOME}/gnome-shell/extensions/${GNOME_EXT_UUID}"
@@ -66,6 +67,7 @@ fi
 rm -f "${BIN_DIR}/openscribe" \
       "${BIN_DIR}/openscribe-ctl" \
       "${APPS_DIR}/openscribe.desktop" \
+      "${ICONS_DIR}/openscribe.svg" \
       "${AUTOSTART_DIR}/openscribe.desktop" \
       "${RUNTIME_DIR}/openscribe.runtime.json" \
       "${RUNTIME_DIR}/openscribe.token" \
@@ -73,6 +75,9 @@ rm -f "${BIN_DIR}/openscribe" \
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "${APPS_DIR}" >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t "${DATA_HOME}/icons/hicolor" >/dev/null 2>&1 || true
 fi
 
 if [[ -d "${APP_DIR}" ]]; then

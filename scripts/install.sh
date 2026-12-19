@@ -11,6 +11,7 @@ CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
 APP_DIR="${OPENSCRIBE_DIR:-${DATA_HOME}/openscribe}"
 BIN_DIR="${HOME}/.local/bin"
 APPS_DIR="${DATA_HOME}/applications"
+ICONS_DIR="${DATA_HOME}/icons/hicolor/scalable/apps"
 AUTOSTART_DIR="${CONFIG_HOME}/autostart"
 
 ENABLE_AUTOSTART=0
@@ -65,7 +66,7 @@ if ! BUN_BIN="$(find_bun)"; then
   }
 fi
 
-mkdir -p "${DATA_HOME}" "${BIN_DIR}" "${APPS_DIR}"
+mkdir -p "${DATA_HOME}" "${BIN_DIR}" "${APPS_DIR}" "${ICONS_DIR}"
 
 if [[ -d "${APP_DIR}/.git" ]]; then
   echo "Updating OpenScribe in ${APP_DIR}..."
@@ -101,20 +102,29 @@ exec "\${BUN_BIN}" "${APP_DIR}/src/ctl.ts" "\$@"
 EOF
 chmod +x "${BIN_DIR}/openscribe-ctl"
 
+cp "${APP_DIR}/assets/icons/openscribe.svg" "${ICONS_DIR}/openscribe.svg"
+
 cat > "${APPS_DIR}/openscribe.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=OpenScribe
+GenericName=Speech-to-Text Dictation
 Comment=Push-to-Talk & Hands-Free speech-to-text dictation for Linux Wayland
+Keywords=dictation;speech;voice;stt;microphone;transcription;scribe;
 Exec=${BIN_DIR}/openscribe --open-ui
-Icon=${APP_DIR}/assets/icons/openscribe-idle.svg
+Icon=openscribe
 Terminal=false
-Categories=Utility;Audio;
+Categories=Utility;
+StartupNotify=true
+SingleMainWindow=true
 StartupWMClass=dev.openscribe.MiniUI
 EOF
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "${APPS_DIR}" >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t "${DATA_HOME}/icons/hicolor" >/dev/null 2>&1 || true
 fi
 
 if [[ "${ENABLE_AUTOSTART}" -eq 1 ]]; then
@@ -125,7 +135,7 @@ Type=Application
 Name=OpenScribe
 Comment=Speech-to-text dictation daemon
 Exec=${BIN_DIR}/openscribe
-Icon=${APP_DIR}/assets/icons/openscribe-idle.svg
+Icon=openscribe
 Terminal=false
 X-GNOME-Autostart-enabled=true
 EOF

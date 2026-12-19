@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="8" x2="0" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#242428"/>
+      <stop offset="100%" stop-color="#111113"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="8" x2="0" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="64" cy="48" r="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#111113" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mic" x1="64" y1="24" x2="64" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#d4d4dc"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Matte dark squircle (GNOME HIG 8px optical margin) -->
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#glow)"/>
+  <rect x="9" y="9" width="110" height="110" rx="27" fill="none" stroke="url(#rim)" stroke-width="2"/>
+
+  <!-- Subtle shadow under microphone -->
+  <g transform="translate(0, 2.5)" opacity="0.35">
+    <rect x="50" y="26" width="28" height="46" rx="14" fill="#000000"/>
+    <path d="M39 58a25 25 0 0 0 50 0 M64 83v16 M49 99h30"
+          fill="none" stroke="#000000" stroke-width="7" stroke-linecap="round"/>
+  </g>
+
+  <!-- Clean microphone logo matching the tray icon silhouette -->
+  <rect x="50" y="26" width="28" height="46" rx="14" fill="url(#mic)"/>
+  <path d="M39 58a25 25 0 0 0 50 0 M64 83v16 M49 99h30"
+        fill="none" stroke="url(#mic)" stroke-width="7" stroke-linecap="round"/>
+</svg>
