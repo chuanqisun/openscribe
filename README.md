@@ -3,7 +3,7 @@
 Lightweight speech-to-text dictation for Linux (Wayland & X11), powered by **ElevenLabs Scribe v3 Live**.
 
 <p>
-  <img src="./assets/screenshot.png" alt="OpenScribe interface" width="432" />
+  <img src="./assets/screenshot.png" alt="OpenScribe interface" width="800" />
 </p>
 
 ## Install
