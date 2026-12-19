@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # OpenScribe one-line user-space installer & updater (zero sudo required).
-# Installs to ~/.local/share/openscribe and ~/.local/bin/openscribe.
+# Idempotent: re-running always updates to the latest version while preserving
+# user settings (~/.config/openscribe), OS keyring secrets, and autostart choice.
 
 REPO_URL="${OPENSCRIBE_REPO:-https://github.com/chuanqisun/openscribe.git}"
 BRANCH="${OPENSCRIBE_BRANCH:-master}"
@@ -68,10 +69,20 @@ fi
 
 mkdir -p "${DATA_HOME}" "${BIN_DIR}" "${APPS_DIR}" "${ICONS_DIR}"
 
+WAS_RUNNING=0
+if pgrep -f "${APP_DIR}/src/daemon.ts" >/dev/null 2>&1; then
+  WAS_RUNNING=1
+fi
+
+IS_UPDATE=0
 if [[ -d "${APP_DIR}/.git" ]]; then
+  IS_UPDATE=1
   echo "Updating OpenScribe in ${APP_DIR}..."
-  git -C "${APP_DIR}" fetch --depth 1 origin "${BRANCH}"
-  git -C "${APP_DIR}" pull --ff-only origin "${BRANCH}"
+  # Fetch latest commit directly and hard-reset (safe for shallow --depth 1 clones & history rewrites;
+  # user config and secrets live in ~/.config/openscribe and OS keyring, never in APP_DIR).
+  git -C "${APP_DIR}" fetch --depth 1 "${REPO_URL}" "${BRANCH}"
+  git -C "${APP_DIR}" reset --hard FETCH_HEAD
+  git -C "${APP_DIR}" clean -fd -e dist
 else
   if [[ -e "${APP_DIR}" ]]; then
     echo "Error: ${APP_DIR} exists and is not a git repository. Remove it first or set OPENSCRIBE_DIR." >&2
@@ -83,7 +94,9 @@ fi
 
 echo "Building openscribe-inputd..."
 mkdir -p "${APP_DIR}/dist"
-gcc -O2 -Wall -Wextra -o "${APP_DIR}/dist/openscribe-inputd" "${APP_DIR}/native/inputd/openscribe-inputd.c"
+TMP_BIN="${APP_DIR}/dist/openscribe-inputd.tmp.$$"
+gcc -O2 -Wall -Wextra -o "${TMP_BIN}" "${APP_DIR}/native/inputd/openscribe-inputd.c"
+mv -f "${TMP_BIN}" "${APP_DIR}/dist/openscribe-inputd"
 chmod +x "${APP_DIR}/scripts/"*.sh
 
 cat > "${BIN_DIR}/openscribe" <<EOF
@@ -142,8 +155,26 @@ EOF
   echo "Enabled autostart on login (${AUTOSTART_DIR}/openscribe.desktop)."
 fi
 
+if [[ "${WAS_RUNNING}" -eq 1 ]]; then
+  echo "Restarting running OpenScribe daemon..."
+  "${BIN_DIR}/openscribe-ctl" quit >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do
+    pgrep -f "${APP_DIR}/src/daemon.ts" >/dev/null 2>&1 || break
+    sleep 0.1
+  done
+  pkill -f "${APP_DIR}/src/daemon.ts" >/dev/null 2>&1 || true
+  nohup "${BIN_DIR}/openscribe" >/dev/null 2>&1 </dev/null &
+  disown >/dev/null 2>&1 || true
+fi
+
+VERSION="$(git -C "${APP_DIR}" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+ACTION_WORD="installed"
+if [[ "${IS_UPDATE}" -eq 1 ]]; then
+  ACTION_WORD="updated"
+fi
+
 echo ""
-echo "OpenScribe installed successfully!"
+echo "OpenScribe (${VERSION}) ${ACTION_WORD} successfully!"
 echo "  Launch:    openscribe --open-ui   (or search 'OpenScribe' in your app menu)"
 echo "  Uninstall: ${APP_DIR}/scripts/uninstall.sh"
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then

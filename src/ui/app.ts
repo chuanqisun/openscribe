@@ -47,6 +47,8 @@ const commitSelect = $<HTMLSelectElement>("commit-select");
 const modelInput = $<HTMLInputElement>("model-input");
 const noVerbatimCheck = $<HTMLInputElement>("noverbatim-check");
 const logList = $<HTMLDivElement>("log-list");
+const appVersion = $<HTMLSpanElement>("app-version");
+const repoLink = $<HTMLAnchorElement>("repo-link");
 
 const DOT_CLASS: Record<DictationState, string> = {
   idle: "dot idle",
@@ -208,6 +210,9 @@ function renderSetup(setup: SetupStatus): void {
   }
 
   autostartCheck.checked = Boolean(setup.autostart.enabled);
+  setText(appVersion, setup.app.version);
+  appVersion.title = `OpenScribe commit ${setup.app.version}`;
+  if (repoLink.href !== setup.app.repoUrl) repoLink.href = setup.app.repoUrl;
 }
 
 function renderSecretStatus(sec: StateSnapshot["secretStatus"]): void {

@@ -438,6 +438,10 @@ describe("OpenScribeController live segment flushing", () => {
       await mgr.setAutostart(false);
       expect(await mgr.isAutostartEnabled()).toBe(false);
       expect(await Bun.file(mgr.getAutostartPath()).exists()).toBe(false);
+
+      const status = await mgr.getStatus({ connected: false, grabbedNames: [], deniedNames: [] });
+      expect(status.app.version).toMatch(/^[0-9a-f]{7,}$/);
+      expect(status.app.repoUrl).toBe("https://github.com/chuanqisun/openscribe");
     } finally {
       await $`rm -rf ${tmpHome}`.nothrow().quiet();
     }

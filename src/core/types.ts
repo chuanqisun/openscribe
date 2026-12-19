@@ -146,6 +146,10 @@ export interface SetupStatus {
   autostart: {
     enabled: boolean;
   };
+  app: {
+    version: string;
+    repoUrl: string;
+  };
 }
 
 export interface CommittedSegmentEvent {

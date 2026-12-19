@@ -18,6 +18,26 @@ try {
 
 const { default: Gio } = await import("gi://Gio");
 
+function attachExternalLinkHandler(webview, WK) {
+  webview.connect("decide-policy", (_view, decision, type) => {
+    if (
+      type !== WK.PolicyDecisionType.NAVIGATION_ACTION &&
+      type !== WK.PolicyDecisionType.NEW_WINDOW_ACTION
+    ) {
+      return false;
+    }
+    const uri = decision.get_navigation_action?.()?.get_request?.()?.get_uri?.() ?? "";
+    if (/^https?:\/\//i.test(uri) && !uri.startsWith("http://127.0.0.1:")) {
+      decision.ignore();
+      try {
+        Gio.AppInfo.launch_default_for_uri(uri, null);
+      } catch {}
+      return true;
+    }
+    return false;
+  });
+}
+
 let app;
 let createWindow;
 
@@ -43,6 +63,7 @@ if (WebKit6) {
     webview.vexpand = true;
     webview.hexpand = true;
     webview.get_settings().enable_developer_extras = true;
+    attachExternalLinkHandler(webview, WebKit6);
     toolbar.set_content(webview);
     win.set_content(toolbar);
     win.connect("close-request", () => {
@@ -71,6 +92,7 @@ if (WebKit6) {
     win.set_titlebar(new Gtk.HeaderBar({ title: "OpenScribe", show_close_button: true }));
     const webview = new WebKit2.WebView();
     webview.get_settings().enable_developer_extras = true;
+    attachExternalLinkHandler(webview, WebKit2);
     win.add(webview);
     win.connect("destroy", onClosed);
     win.show_all();

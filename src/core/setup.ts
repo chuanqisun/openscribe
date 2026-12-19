@@ -4,6 +4,28 @@ import type { InputdStatus, SetupStatus } from "./types.ts";
 const ROOT_DIR = joinPath(import.meta.dir, "..", "..");
 const UDEV_RULE_PATH = "/etc/udev/rules.d/70-openscribe.rules";
 const GNOME_EXT_UUID = "openscribe-osd@openscribe.dev";
+const REPO_URL = "https://github.com/chuanqisun/openscribe";
+
+let cachedVersion: string | null = null;
+
+async function resolveAppVersion(): Promise<string> {
+  if (cachedVersion !== null) return cachedVersion;
+  const gitBin = Bun.which("git");
+  if (gitBin) {
+    const res = await runCommand([gitBin, "-C", ROOT_DIR, "rev-parse", "--short", "HEAD"]);
+    if (res.ok && res.stdout) {
+      cachedVersion = res.stdout;
+      return cachedVersion;
+    }
+  }
+  try {
+    const pkg = (await Bun.file(joinPath(ROOT_DIR, "package.json")).json()) as { version?: string };
+    cachedVersion = pkg.version || "dev";
+  } catch {
+    cachedVersion = "dev";
+  }
+  return cachedVersion;
+}
 
 function isExtensionEnabledFromInfo(stdout: string): boolean {
   return /^\s*(Enabled:\s*Yes|State:\s*(ACTIVE|ENABLED))\s*$/mi.test(stdout);
@@ -78,11 +100,12 @@ export class SetupManager {
   }
 
   async getStatus(inputd: InputdStatus): Promise<SetupStatus> {
-    const [ruleInstalled, gnomeDirExists, extInstalled, autostartEnabled] = await Promise.all([
+    const [ruleInstalled, gnomeDirExists, extInstalled, autostartEnabled, appVersion] = await Promise.all([
       Bun.file(UDEV_RULE_PATH).exists(),
       pathExists(joinPath(this.homeDir, ".local", "share", "gnome-shell")),
       pathExists(this.getGnomeExtTarget()),
       this.isAutostartEnabled(),
+      resolveAppVersion(),
     ]);
 
     const pkexecAvailable = Bun.which("pkexec") !== null;
@@ -127,6 +150,10 @@ export class SetupManager {
       },
       autostart: {
         enabled: autostartEnabled,
+      },
+      app: {
+        version: appVersion,
+        repoUrl: REPO_URL,
       },
     };
   }

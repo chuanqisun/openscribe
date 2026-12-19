@@ -278,6 +278,20 @@ input.has-key-warn::placeholder { color: var(--warn); }
 .log-item.warn { color: var(--warn); }
 .log-item.error { color: #f27474; }
 
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+}
+.version { font-family: ui-monospace, monospace; }
+.footer-link { color: var(--muted); text-decoration: none; }
+.footer-link:hover { color: var(--text); text-decoration: underline; }
+
 @media (max-width: 340px) {
   .app { padding: 8px 10px 10px; }
   .row { grid-template-columns: 1fr; gap: 3px; }
