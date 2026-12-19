@@ -41,6 +41,7 @@ const inputSetupBtn = $<HTMLButtonElement>("input-setup-btn");
 const osdSetupRow = $<HTMLDivElement>("osd-setup-row");
 const osdSetupStatus = $<HTMLSpanElement>("osd-setup-status");
 const osdSetupBtn = $<HTMLButtonElement>("osd-setup-btn");
+const autostartCheck = $<HTMLInputElement>("autostart-check");
 const setupMsg = $<HTMLParagraphElement>("setup-msg");
 const commitSelect = $<HTMLSelectElement>("commit-select");
 const modelInput = $<HTMLInputElement>("model-input");
@@ -204,6 +205,8 @@ function renderSetup(setup: SetupStatus): void {
     osdSetupStatus.className = cls;
     osdSetupBtn.textContent = osd.installed ? "Uninstall" : "Install";
   }
+
+  autostartCheck.checked = Boolean(setup.autostart.enabled);
 }
 
 function renderSecretStatus(sec: StateSnapshot["secretStatus"]): void {
@@ -352,23 +355,25 @@ async function saveConfigPatch(): Promise<void> {
   );
 }
 
+async function postSetup(path: string): Promise<void> {
+  showSetupNotice("");
+  const res = await api<{ message: string; status: SetupStatus }>(`/api/v1/setup/${path}`, {
+    method: "POST",
+  });
+  renderSetup(res.status);
+  showSetupNotice(res.message);
+}
+
 async function runSetupAction(
   btn: HTMLButtonElement,
   target: "input-access" | "gnome-osd",
   installed: boolean,
 ): Promise<void> {
-  const action = installed ? "uninstall" : "install";
   btn.disabled = true;
   const orig = btn.textContent;
   btn.textContent = installed ? "Removing..." : "Installing...";
-  showSetupNotice("");
   try {
-    const res = await api<{ message: string; status: SetupStatus }>(
-      `/api/v1/setup/${target}/${action}`,
-      { method: "POST" },
-    );
-    renderSetup(res.status);
-    showSetupNotice(res.message);
+    await postSetup(`${target}/${installed ? "uninstall" : "install"}`);
   } catch (err) {
     btn.textContent = orig;
     showSetupNotice(err instanceof Error ? err.message : String(err), true);
@@ -466,6 +471,18 @@ inputSetupBtn.addEventListener("click", () =>
 osdSetupBtn.addEventListener("click", () =>
   void runSetupAction(osdSetupBtn, "gnome-osd", Boolean(currentSetup?.gnomeOsd.installed)),
 );
+autostartCheck.addEventListener("change", async () => {
+  const enable = autostartCheck.checked;
+  autostartCheck.disabled = true;
+  try {
+    await postSetup(`autostart/${enable ? "enable" : "disable"}`);
+  } catch (err) {
+    autostartCheck.checked = !enable;
+    showSetupNotice(err instanceof Error ? err.message : String(err), true);
+  } finally {
+    autostartCheck.disabled = false;
+  }
+});
 
 for (const input of [
   micSelect,

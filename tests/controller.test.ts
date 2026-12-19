@@ -1,9 +1,12 @@
+import { $ } from "bun";
 import { describe, expect, test } from "bun:test";
-import { startApiServer } from "../src/api/server.ts";
+import { startApiServer, tryHandoffToRunningDaemon } from "../src/api/server.ts";
 import type { AudioBackend } from "../src/audio/backend.ts";
 import { DEFAULT_CONFIG } from "../src/core/config.ts";
 import { OpenScribeController } from "../src/core/controller.ts";
+import { joinPath } from "../src/core/paths.ts";
 import { SecretStore } from "../src/core/secrets.ts";
+import { SetupManager } from "../src/core/setup.ts";
 import type { InputBackend } from "../src/input/backend.ts";
 import type { SttProvider } from "../src/stt/provider.ts";
 
@@ -347,6 +350,92 @@ describe("OpenScribeController live segment flushing", () => {
       osdWs.close();
       controller.shutdown();
       await api.stop();
+    }
+  });
+
+  test("single-instance handoff opens existing UI with activation token and ignores stale runtime files", async () => {
+    const openedTokens: Array<string | undefined> = [];
+    const controller = new OpenScribeController({
+      config: structuredClone(DEFAULT_CONFIG),
+      audioBackend: null,
+      sttProvider: {
+        id: "mock",
+        async transcribeStream() {
+          return { text: "", segments: [], connectMs: 0, flushToCommitMs: 0, bytesTransmitted: 0, chunksSent: 0 };
+        },
+      },
+      secretStore: new SecretStore({ env: { ELEVENLABS_API_KEY: "test_key" } }),
+      inputBackend: {
+        isConnected: () => false,
+        getStatus: () => ({ connected: false, grabbedNames: [], deniedNames: [] }),
+        start() {}, stop() {}, updateBinding() {}, setGrabEscape() {}, rescan() {},
+        async typeText() { return { injected: false, method: "none" }; },
+      },
+    });
+    await controller.init();
+
+    const api = await startApiServer({
+      controller,
+      port: 0,
+      writeRuntimeFile: false,
+      onOpenUi: (tok) => openedTokens.push(tok),
+    });
+    const runtimePath = `/tmp/openscribe-rt-${Date.now()}.json`;
+
+    try {
+      await Bun.write(
+        runtimePath,
+        JSON.stringify({ port: api.port, url: api.url, token: api.token, pid: 4242 }),
+      );
+
+      // With openUi=true, forwards Wayland activation token and returns live PID
+      const pid1 = await tryHandoffToRunningDaemon({
+        openUi: true,
+        activationToken: "xdg-tok-123",
+        runtimePath,
+      });
+      expect(pid1).toBe(4242);
+      expect(openedTokens).toEqual(["xdg-tok-123"]);
+
+      // With openUi=false, detects live daemon without opening UI
+      const pid2 = await tryHandoffToRunningDaemon({ openUi: false, runtimePath });
+      expect(pid2).toBe(4242);
+      expect(openedTokens).toEqual(["xdg-tok-123"]);
+
+      // After daemon stops, stale runtime file yields null so a fresh daemon can start
+      await api.stop();
+      const stale = await tryHandoffToRunningDaemon({ openUi: true, runtimePath });
+      expect(stale).toBeNull();
+    } finally {
+      controller.shutdown();
+      await api.stop().catch(() => {});
+      await Bun.file(runtimePath).delete().catch(() => {});
+    }
+  });
+
+  test("SetupManager toggles XDG autostart desktop entry cleanly", async () => {
+    const tmpHome = `/tmp/openscribe-auto-${Date.now()}`;
+    const mgr = new SetupManager({ homeDir: tmpHome, configHome: joinPath(tmpHome, ".config") });
+    try {
+      expect(await mgr.isAutostartEnabled()).toBe(false);
+
+      await mgr.setAutostart(true);
+      expect(await mgr.isAutostartEnabled()).toBe(true);
+      const desktop = await Bun.file(mgr.getAutostartPath()).text();
+      expect(desktop).toContain("X-GNOME-Autostart-enabled=true");
+      expect(desktop).toContain("Name=OpenScribe");
+
+      // Prefer installed ~/.local/bin/openscribe when present
+      const fakeBin = joinPath(tmpHome, ".local", "bin", "openscribe");
+      await Bun.write(fakeBin, "#!/bin/sh\n", { createPath: true });
+      await mgr.setAutostart(true);
+      expect(await Bun.file(mgr.getAutostartPath()).text()).toContain(`Exec=${fakeBin}`);
+
+      await mgr.setAutostart(false);
+      expect(await mgr.isAutostartEnabled()).toBe(false);
+      expect(await Bun.file(mgr.getAutostartPath()).exists()).toBe(false);
+    } finally {
+      await $`rm -rf ${tmpHome}`.nothrow().quiet();
     }
   });
 });

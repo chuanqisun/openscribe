@@ -39,6 +39,7 @@ sudo apt install gir1.2-webkit-6.0
 4. Optional integrations built right into the config window:
    - **Keyboards → Install**: enables global hotkeys across all keyboards (including built-in laptop keyboards and KMonad) via a reversible `uaccess` udev rule — takes effect immediately with no relogin.
    - **GNOME OSD → Install**: enables a click-through bottom floating pill showing live interim text (activates automatically on next GNOME login; top-bar tray preview works immediately).
+   - **Autostart → Start on login**: toggles `~/.config/autostart/openscribe.desktop` directly from the UI (equivalent to `--autostart`).
 
 ### Controls
 

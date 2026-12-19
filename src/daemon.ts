@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { startApiServer } from "./api/server.ts";
+import { startApiServer, tryHandoffToRunningDaemon } from "./api/server.ts";
 import { probeAudioBackend } from "./audio/fallbacks.ts";
 import { loadConfig } from "./core/config.ts";
 import { OpenScribeController } from "./core/controller.ts";
@@ -197,6 +197,19 @@ async function main(): Promise<void> {
   const g = globalThis as { __openscribeCleanup?: () => Promise<void> };
   if (g.__openscribeCleanup) {
     await g.__openscribeCleanup().catch(() => {});
+  } else if (portOverride === null) {
+    const existingPid = await tryHandoffToRunningDaemon({
+      openUi: openUiOnStart,
+      activationToken: Bun.env.XDG_ACTIVATION_TOKEN,
+    });
+    if (existingPid !== null) {
+      console.log(
+        openUiOnStart
+          ? `[openscribe] Already running (pid ${existingPid}); opened existing Mini UI.`
+          : `[openscribe] Already running (pid ${existingPid}).`,
+      );
+      process.exit(0);
+    }
   }
 
   const config = await loadConfig();
@@ -251,7 +264,7 @@ async function main(): Promise<void> {
     controller,
     port: portOverride !== null && Number.isFinite(portOverride) ? portOverride : config.ui.port,
     writeRuntimeFile: portOverride === null,
-    onOpenUi: () => void spawnMiniUi(apiServer.url),
+    onOpenUi: (token) => void spawnMiniUi(apiServer.url, token),
     onQuit: () => void teardown(true),
   });
 

@@ -5,24 +5,72 @@ const ROOT_DIR = joinPath(import.meta.dir, "..", "..");
 const UDEV_RULE_PATH = "/etc/udev/rules.d/70-openscribe.rules";
 const GNOME_EXT_UUID = "openscribe-osd@openscribe.dev";
 
-function getHomeDir(): string {
-  return Bun.env.HOME ?? "/tmp";
-}
-
-function getGnomeExtTarget(): string {
-  return joinPath(getHomeDir(), ".local", "share", "gnome-shell", "extensions", GNOME_EXT_UUID);
-}
-
 function isExtensionEnabledFromInfo(stdout: string): boolean {
   return /^\s*(Enabled:\s*Yes|State:\s*(ACTIVE|ENABLED))\s*$/mi.test(stdout);
 }
 
 export class SetupManager {
+  private readonly homeDir: string;
+  private readonly configHome: string;
+
+  constructor(options?: { homeDir?: string; configHome?: string }) {
+    this.homeDir = options?.homeDir ?? Bun.env.HOME ?? "/tmp";
+    const xdg = options?.configHome ?? Bun.env.XDG_CONFIG_HOME;
+    this.configHome = xdg?.trim() ? xdg.trim() : joinPath(this.homeDir, ".config");
+  }
+
+  private getGnomeExtTarget(): string {
+    return joinPath(this.homeDir, ".local", "share", "gnome-shell", "extensions", GNOME_EXT_UUID);
+  }
+
+  getAutostartPath(): string {
+    return joinPath(this.configHome, "autostart", "openscribe.desktop");
+  }
+
+  async isAutostartEnabled(): Promise<boolean> {
+    try {
+      const text = await Bun.file(this.getAutostartPath()).text();
+      return !/^\s*(Hidden=true|X-GNOME-Autostart-enabled=false)\s*$/mi.test(text);
+    } catch {
+      return false;
+    }
+  }
+
+  async setAutostart(enabled: boolean): Promise<{ message: string }> {
+    const path = this.getAutostartPath();
+    if (!enabled) {
+      await Bun.file(path).delete().catch(() => {});
+      return { message: "Disabled start on login." };
+    }
+
+    const installedBin = joinPath(this.homeDir, ".local", "bin", "openscribe");
+    const execLine = (await Bun.file(installedBin).exists())
+      ? installedBin
+      : `${process.execPath} ${joinPath(ROOT_DIR, "src", "daemon.ts")}`;
+    const iconPath = joinPath(ROOT_DIR, "assets", "icons", "openscribe-idle.svg");
+
+    const entry = [
+      "[Desktop Entry]",
+      "Type=Application",
+      "Name=OpenScribe",
+      "Comment=Speech-to-text dictation daemon",
+      `Exec=${execLine}`,
+      `Icon=${iconPath}`,
+      "Terminal=false",
+      "X-GNOME-Autostart-enabled=true",
+      "",
+    ].join("\n");
+
+    await Bun.write(path, entry, { createPath: true });
+    return { message: "Enabled start on login." };
+  }
+
   async getStatus(inputd: InputdStatus): Promise<SetupStatus> {
-    const [ruleInstalled, gnomeDirExists, extInstalled] = await Promise.all([
+    const [ruleInstalled, gnomeDirExists, extInstalled, autostartEnabled] = await Promise.all([
       Bun.file(UDEV_RULE_PATH).exists(),
-      pathExists(joinPath(getHomeDir(), ".local", "share", "gnome-shell")),
-      pathExists(getGnomeExtTarget()),
+      pathExists(joinPath(this.homeDir, ".local", "share", "gnome-shell")),
+      pathExists(this.getGnomeExtTarget()),
+      this.isAutostartEnabled(),
     ]);
 
     const pkexecAvailable = Bun.which("pkexec") !== null;
@@ -34,13 +82,11 @@ export class SetupManager {
     let needsRelogin = false;
 
     if (gnomeSupported && extInstalled && gnomeExtBin) {
-      // Single D-Bus query via `gnome-extensions info` (2.7x faster than info + list --enabled).
       const info = await runCommand([gnomeExtBin, "info", GNOME_EXT_UUID]);
       if (!info.ok) {
         needsRelogin = true;
       } else {
         extEnabled = isExtensionEnabledFromInfo(info.stdout);
-        // Self-heal: if installed & discovered after relogin but disabled, enable automatically.
         if (!extEnabled) {
           const en = await runCommand([gnomeExtBin, "enable", GNOME_EXT_UUID]);
           if (en.ok) {
@@ -67,13 +113,13 @@ export class SetupManager {
         enabled: extEnabled,
         needsRelogin,
       },
+      autostart: {
+        enabled: autostartEnabled,
+      },
     };
   }
 
-  private async runPrivilegedScript(
-    scriptName: string,
-    onRescan?: () => void,
-  ): Promise<void> {
+  private async runPrivilegedScript(scriptName: string, onRescan?: () => void): Promise<void> {
     const pkexec = Bun.which("pkexec");
     if (!pkexec) {
       throw new Error(`pkexec not found; run ./scripts/${scriptName} in a terminal.`);

@@ -141,6 +141,9 @@ export interface SetupStatus {
     enabled: boolean;
     needsRelogin: boolean;
   };
+  autostart: {
+    enabled: boolean;
+  };
 }
 
 export interface CommittedSegmentEvent {

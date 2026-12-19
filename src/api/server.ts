@@ -35,6 +35,33 @@ export function getRuntimeInfoPath(): string {
   return joinPath(getRuntimeDir(), "openscribe.runtime.json");
 }
 
+/**
+ * Checks whether an OpenScribe daemon is already alive at `runtimePath`.
+ * If so, optionally forwards `open-ui` (with Wayland activation token) and returns its PID.
+ */
+export async function tryHandoffToRunningDaemon(options: {
+  openUi: boolean;
+  activationToken?: string;
+  runtimePath?: string;
+}): Promise<number | null> {
+  try {
+    const rt = (await Bun.file(options.runtimePath ?? getRuntimeInfoPath()).json()) as RuntimeInfo;
+    if (!rt?.port || !rt?.token) return null;
+    const url = `http://127.0.0.1:${rt.port}${options.openUi ? "/api/v1/action/open-ui" : "/api/v1/state"}`;
+    const headers: Record<string, string> = { "X-OpenScribe-Token": rt.token };
+    if (options.openUi) headers["Content-Type"] = "application/json";
+    const resp = await fetch(url, {
+      method: options.openUi ? "POST" : "GET",
+      headers,
+      body: options.openUi ? JSON.stringify({ activationToken: options.activationToken }) : undefined,
+      signal: AbortSignal.timeout(500),
+    });
+    return resp.ok ? rt.pid : null;
+  } catch {
+    return null;
+  }
+}
+
 async function getOrCreateSessionToken(): Promise<string> {
   const tokenPath = joinPath(getRuntimeDir(), "openscribe.token");
   try {
@@ -57,7 +84,7 @@ export async function startApiServer(options: {
   controller: OpenScribeController;
   port: number;
   writeRuntimeFile?: boolean;
-  onOpenUi?: () => void;
+  onOpenUi?: (activationToken?: string) => void;
   onQuit?: () => void;
 }): Promise<ApiServerHandle> {
   const { controller, onOpenUi, onQuit } = options;
@@ -114,6 +141,8 @@ export async function startApiServer(options: {
     "input-access/uninstall": () => setupManager.uninstallInputAccess(() => controller.rescanInput()),
     "gnome-osd/install": () => setupManager.installGnomeOsd(),
     "gnome-osd/uninstall": () => setupManager.uninstallGnomeOsd(),
+    "autostart/enable": () => setupManager.setAutostart(true),
+    "autostart/disable": () => setupManager.setAutostart(false),
   };
 
   const server = Bun.serve<WsClientData>({
@@ -178,7 +207,14 @@ export async function startApiServer(options: {
           } else if (action === "clear-transcript") {
             controller.clearTranscript();
           } else if (action === "open-ui") {
-            onOpenUi?.();
+            let activationToken: string | undefined;
+            try {
+              const body = (await req.json()) as { activationToken?: string };
+              if (typeof body.activationToken === "string" && body.activationToken.trim()) {
+                activationToken = body.activationToken.trim();
+              }
+            } catch {}
+            onOpenUi?.(activationToken);
           } else if (action === "quit") {
             onQuit?.();
           } else {
