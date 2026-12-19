@@ -82,9 +82,11 @@ export interface TranscribeStreamOptions {
   audioStream: ReadableStream<Uint8Array>;
   sampleRate: number;
   commitStrategy: CommitStrategy;
+  keepaliveIntervalMs?: number;
   signal?: AbortSignal;
   onState?: (state: string) => void;
-  onPartial?: (partialText: string) => void;
+  /** Fired with (joinedPreviewText, unsettledPartialOnly). */
+  onPartial?: (partialText: string, unsettledOnly?: string) => void;
   /** Fired for each committed segment (enables incremental typing in hands-free mode). */
   onCommittedSegment?: (segmentText: string) => void;
   onMetrics?: (metrics: Partial<DictationMetrics>) => void;

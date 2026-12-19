@@ -1,53 +1,70 @@
 # OpenScribe
 
-Lightweight, modern Linux Wayland speech-to-text dictation daemon powered by **ElevenLabs Scribe v3 Live (`scribe_v3_live`)**.
+Lightweight speech-to-text dictation for Linux (Wayland & X11), powered by **ElevenLabs Scribe v3 Live**.
 
-See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the complete architecture, GNOME 50 / Wayland findings, and trade-offs.
+<p>
+  <img src="./assets/screenshot.png" alt="OpenScribe interface" width="432" />
+</p>
 
-## Quickstart (Stateless, Zero `systemd` Required)
+## Install
 
-Runs directly out of this directory with **Bun 1.4+**, **PipeWire**, **GJS**, and stock **gcc**:
-
-```bash
-# 1. Run tests
-bun test
-
-# 2. Launch OpenScribe (auto-builds & starts inputd + pure D-Bus tray + Mini UI with live HMR)
-bun run dev
-```
-
-Other handy commands:
+Requires `git`, `gcc`, and `gjs` (with WebKitGTK & PipeWire/PulseAudio/ALSA — preinstalled on Ubuntu GNOME). Bun is installed automatically if not already present. No `sudo` or `systemd` service is required.
 
 ```bash
-bun run dev:watch       # Auto-restart daemon on backend TS edits
-bun run start           # Background daemon + tray + inputd (UI opens on-demand from tray)
-bun run ctl status      # Inspect live daemon & keyboard grab status
-bun run ctl devices     # List probed PipeWire microphones
-bun run ctl open-ui     # Open on-demand WebKitGTK Mini UI (0 MB RAM when closed)
+curl -fsSL https://raw.githubusercontent.com/chuanqisun/openscribe/master/scripts/install.sh | bash
 ```
 
-## Global Hotkeys (`Super+V` / `Super+Double-V` / `Escape`) & Keyboard Access
-
-`bun run dev` automatically builds and spawns `dist/openscribe-inputd`, which intercepts `Super+V` before GNOME sees it (preventing `<Super>v` notification tray and Activities Overview via `KEY_F24`), grabs `Escape` only while in Hands-Free mode, and types committed text via `/dev/uinput`.
-
-- **No `systemd` service is required.**
-- Keyboards that already have user ACLs (e.g. `Dygma Raise Keyboard`) work immediately with **zero installation**.
-- To also intercept built-in laptop keyboards or virtual remappers like **`KMonad output`** (`/dev/input/event*` owned by `root:input`), install the reversible 2-line `uaccess` udev rule (applies instantaneously, no logout, no `input` group, no `systemd` daemon):
+To also start OpenScribe automatically in the tray on login:
 
 ```bash
-./scripts/install-input-access.sh      # Install reversible 2-line udev uaccess rule
-./scripts/uninstall-input-access.sh    # Remove rule & restore default kernel ACLs
+curl -fsSL https://raw.githubusercontent.com/chuanqisun/openscribe/master/scripts/install.sh | bash -s -- --autostart
 ```
 
-## Optional Modern GNOME 50 Enhancements
+Re-running the install command updates OpenScribe in place.
 
-1. **Floating Click-Through OSD Pill** (non-focus-stealing live interim captions over fullscreen apps on GNOME 48–50 Wayland):
+*(Optional)* For crisp Wayland fractional scaling with GTK 4 + Libadwaita + WebKit 6.0 on Ubuntu:
+
+```bash
+sudo apt install gir1.2-webkit-6.0
+```
+
+## Usage
+
+1. Open **OpenScribe** from your application menu, or run:
    ```bash
-   ./scripts/install-gnome-osd.sh
-   ./scripts/uninstall-gnome-osd.sh
+   openscribe --open-ui
    ```
-   *(Without it, OpenScribe automatically uses top-bar `XAyatanaLabel` status text with zero focus steal.)*
-2. **GTK 4 + Libadwaita + WebKit 6.0 Fractional Scaling** (optional 70 KB Ubuntu package; `shell/webview.gjs` automatically upgrades from GTK 3 / WebKit2 4.1 when present):
-   ```bash
-   sudo apt install gir1.2-webkit-6.0
-   ```
+2. Paste your **ElevenLabs API key** and click **Save** (stored securely in your OS keyring, with `0600` file fallback and `ELEVENLABS_API_KEY` env override).
+3. Choose your **Microphone**, **Language** (defaults to English), and optional **Speaker Lock** (diarizes and transcribes only the first speaker).
+4. Optional integrations built right into the config window:
+   - **Keyboards → Install**: enables global hotkeys across all keyboards (including built-in laptop keyboards and KMonad) via a reversible `uaccess` udev rule — takes effect immediately with no relogin.
+   - **GNOME OSD → Install**: enables a click-through bottom floating pill showing live interim text (activates automatically on next GNOME login; top-bar tray preview works immediately).
+
+### Controls
+
+| Action | Default | Indicator Color |
+| :--- | :--- | :--- |
+| **Push-to-Talk** | Hold `Super + V` | Red |
+| **Hands-Free Listening** | Double-tap `Super + V` | Blue |
+| **Stop Hands-Free** | `Escape` | Purple while flushing |
+| **Pause / Resume** | Middle-click tray icon (or **Pause** in UI) | Muted gray mic |
+
+Shortcuts are configurable directly in the UI. Closing the config window keeps OpenScribe running in the system tray with zero webview memory overhead.
+
+## Uninstall
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/chuanqisun/openscribe/master/scripts/uninstall.sh | bash
+```
+
+To also delete saved settings in `~/.config/openscribe`, pass `--purge`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/chuanqisun/openscribe/master/scripts/uninstall.sh | bash -s -- --purge
+```
+
+---
+
+## Development
+
+Looking to hack on OpenScribe, run tests, or read the architecture notes? See [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md) and [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).

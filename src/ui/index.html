@@ -13,19 +13,30 @@
           <span id="status-dot" class="dot idle" aria-hidden="true"></span>
           <span class="title">OpenScribe</span>
         </div>
-        <button id="pause-btn" class="btn" type="button">Pause</button>
+        <div class="top-actions">
+          <button id="ptt-btn" class="btn btn-primary" type="button">Push to talk</button>
+          <button id="handsfree-btn" class="btn" type="button">Hands-Free</button>
+          <button id="pause-btn" class="btn" type="button">Pause</button>
+        </div>
       </header>
 
       <section class="group live">
-        <div class="meter" aria-label="Microphone level">
-          <div id="rms-bar" class="meter-fill"></div>
+        <div id="transcript-wrap" class="transcript-wrap">
+          <div id="transcript-backdrop" class="transcript-backdrop" aria-hidden="true"></div>
+          <textarea
+            id="transcript-box"
+            class="transcript"
+            rows="1"
+            placeholder="Hold Super+V to dictate"
+            aria-label="Transcript"
+          ></textarea>
         </div>
-        <div id="transcript-box" class="transcript" aria-live="polite">
-          <span class="muted">Hold Super+V to dictate</span>
-        </div>
-        <div class="action-row">
-          <button id="ptt-btn" class="btn btn-primary" type="button">Hold to Talk</button>
-          <button id="handsfree-btn" class="btn" type="button">Hands-Free</button>
+        <div class="transcript-bar">
+          <span id="error-text" class="error"></span>
+          <div class="transcript-actions">
+            <button id="copy-text-btn" class="btn" type="button" disabled>Copy</button>
+            <button id="clear-text-btn" class="btn" type="button" disabled>Clear</button>
+          </div>
         </div>
       </section>
 
@@ -44,11 +55,16 @@
           </div>
         </div>
 
-        <div class="row">
+        <div class="row row-top">
           <label class="field-label" for="mic-select">Mic</label>
-          <div class="inline">
-            <select id="mic-select"></select>
-            <button id="refresh-mics-btn" class="btn" type="button">Refresh</button>
+          <div class="mic-stack">
+            <div class="inline">
+              <select id="mic-select"></select>
+              <button id="refresh-mics-btn" class="btn" type="button">Refresh</button>
+            </div>
+            <div class="meter" aria-label="Microphone level">
+              <div id="rms-bar" class="meter-fill"></div>
+            </div>
           </div>
         </div>
 

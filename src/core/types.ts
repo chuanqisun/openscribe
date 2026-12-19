@@ -134,12 +134,21 @@ export interface SetupStatus {
   };
 }
 
+export interface CommittedSegmentEvent {
+  seq: number;
+  text: string;
+}
+
 export interface StateSnapshot {
   state: DictationState;
   mode: TriggerMode | null;
   paused: boolean;
   rmsLevel: number;
   interimText: string;
+  /** Only the currently unsettled (uncommitted) partial words for live gray highlighting. */
+  unsettledText: string;
+  /** Most recent finalized segment with monotonic sequence number for range-tracked insertion. */
+  lastCommitted: CommittedSegmentEvent | null;
   lastTranscript: string;
   lastError: string | null;
   audioBackend: AudioBackendName | "none";

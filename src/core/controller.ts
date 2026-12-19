@@ -4,6 +4,7 @@ import type { SecretStore } from "./secrets.ts";
 import { DictationStateMachine } from "./state-machine.ts";
 import type {
   AudioDevice,
+  CommittedSegmentEvent,
   DictationMetrics,
   HotkeyInputEvent,
   LogEntry,
@@ -55,8 +56,12 @@ export class OpenScribeController {
 
   private rmsLevel = 0;
   private interimText = "";
+  private unsettledText = "";
+  private committedSeq = 0;
+  private lastCommitted: CommittedSegmentEvent | null = null;
   private lastTranscript = "";
   private lastError: string | null = null;
+  private uiWindowFocused = false;
   private secretStatus: SecretStatus = {
     configured: false,
     source: "none",
@@ -154,6 +159,8 @@ export class OpenScribeController {
       paused: this.sm.isPaused(),
       rmsLevel: this.rmsLevel,
       interimText: this.interimText,
+      unsettledText: this.unsettledText,
+      lastCommitted: this.lastCommitted,
       lastTranscript: this.lastTranscript,
       lastError: this.lastError,
       audioBackend: this.audioBackend?.name ?? "none",
@@ -173,6 +180,17 @@ export class OpenScribeController {
   subscribeLogs(fn: (entry: LogEntry) => void): () => void {
     this.logListeners.add(fn);
     return () => this.logListeners.delete(fn);
+  }
+
+  setUiWindowFocused(focused: boolean): void {
+    this.uiWindowFocused = focused;
+  }
+
+  clearTranscript(): void {
+    this.lastTranscript = "";
+    this.unsettledText = "";
+    this.lastError = null;
+    this.emitSnapshot();
   }
 
   rescanInput(): void {
@@ -261,6 +279,7 @@ export class OpenScribeController {
     const sessionId = this.nextSessionId++;
     this.lastError = null;
     this.interimText = "";
+    this.unsettledText = "";
     this.rmsLevel = 0;
     this.metrics = {
       connectMs: null,
@@ -313,11 +332,6 @@ export class OpenScribeController {
     this.activeSession = session;
     this.log("info", `Started ${mode} capture (device=${this.config.audio.deviceId}); buffering audio...`);
 
-    const commitStrategy =
-      mode === "handsfree"
-        ? this.config.elevenlabs.handsFreeCommitStrategy
-        : this.config.elevenlabs.pttCommitStrategy;
-
     const enqueueFlush = (segment: string) => {
       const cleaned = segment.trim();
       if (!cleaned) return;
@@ -325,11 +339,19 @@ export class OpenScribeController {
         session.flushedSegments > 0 && !/^[,.;:!?)\]}]/.test(cleaned);
       const out = needsLeadingSpace ? ` ${cleaned}` : cleaned;
       session.flushedSegments++;
+      this.interimText = "";
+      this.unsettledText = "";
+      this.lastCommitted = { seq: ++this.committedSeq, text: cleaned };
       this.lastTranscript =
         session.flushedSegments === 1 ? cleaned : `${this.lastTranscript}${out}`;
       session.typingQueue = session.typingQueue.then(() => this.injectText(out));
       this.emitSnapshot();
     };
+
+    const isFatalSttError = (msg: string): boolean =>
+      /(auth_error|quota_exceeded|unaccepted_terms|invalid_request|not set|not configured|HTTP 401|HTTP 403)/i.test(
+        msg,
+      );
 
     session.sttPromise = (async () => {
       try {
@@ -339,36 +361,80 @@ export class OpenScribeController {
           throw new Error("ElevenLabs API key not set. Open the Mini UI or set ELEVENLABS_API_KEY.");
         }
 
-        const result = await this.sttProvider.transcribeStream({
-          apiKey: key,
-          audioStream: pushStream.stream,
-          sampleRate: this.config.audio.sampleRate,
-          commitStrategy,
-          signal: abortController.signal,
-          onPartial: (text) => {
-            if (this.activeSession?.id !== sessionId) return;
-            this.interimText = text;
-            this.emitSnapshot();
-          },
-          onCommittedSegment: (segment) => {
-            if (this.activeSession?.id !== sessionId || abortController.signal.aborted) return;
-            // Flush every finished segment straight into the focused input box in real time!
-            enqueueFlush(segment);
-          },
-          onMetrics: (m) => {
-            if (this.activeSession?.id !== sessionId) return;
-            Object.assign(this.metrics, m);
-            this.emitSnapshot();
-          },
-        });
+        let reconnectAttempts = 0;
+        let lastResult: Awaited<ReturnType<SttProvider["transcribeStream"]>> | null = null;
 
-        if (abortController.signal.aborted) return;
+        while (!abortController.signal.aborted) {
+          const activeStrategy =
+            session.mode === "handsfree"
+              ? this.config.elevenlabs.handsFreeCommitStrategy
+              : this.config.elevenlabs.pttCommitStrategy;
 
-        const finalText = result.text.trim();
-        this.metrics.connectMs = result.connectMs;
-        this.metrics.flushToCommitMs = result.flushToCommitMs;
-        this.metrics.bytesTransmitted = result.bytesTransmitted;
-        this.metrics.chunksSent = result.chunksSent;
+          try {
+            lastResult = await this.sttProvider.transcribeStream({
+              apiKey: key,
+              audioStream: pushStream.stream,
+              sampleRate: this.config.audio.sampleRate,
+              commitStrategy: activeStrategy,
+              keepaliveIntervalMs: session.mode === "handsfree" ? 5000 : undefined,
+              signal: abortController.signal,
+              onPartial: (_joined, unsettledOnly) => {
+                if (this.activeSession?.id !== sessionId) return;
+                const current = (unsettledOnly ?? "").trim();
+                this.unsettledText = current;
+                this.interimText = current;
+                this.emitSnapshot();
+              },
+              onCommittedSegment: (segment) => {
+                if (this.activeSession?.id !== sessionId || abortController.signal.aborted) return;
+                reconnectAttempts = 0;
+                // Flush every finished segment straight into the focused input box & UI in real time!
+                enqueueFlush(segment);
+              },
+              onMetrics: (m) => {
+                if (this.activeSession?.id !== sessionId) return;
+                Object.assign(this.metrics, m);
+                this.emitSnapshot();
+              },
+            });
+
+            // In Hands-Free mode, NEVER stop listening unless the user explicitly stopped (committing) or aborted!
+            if (
+              session.mode === "handsfree" &&
+              !session.committing &&
+              !abortController.signal.aborted
+            ) {
+              reconnectAttempts = 0;
+              this.log("info", "Hands-Free stream refreshed; continuing to listen until Escape.");
+              continue;
+            }
+            break;
+          } catch (err) {
+            if (abortController.signal.aborted) return;
+            const errMsg = err instanceof Error ? err.message : String(err);
+            // In Hands-Free mode, transparently recover from silence/time-limit/transient WS closes!
+            if (
+              session.mode === "handsfree" &&
+              !session.committing &&
+              !isFatalSttError(errMsg) &&
+              reconnectAttempts < 5
+            ) {
+              reconnectAttempts++;
+              this.log("warn", `Hands-Free stream interrupted (${errMsg}); reconnecting (${reconnectAttempts}/5)...`);
+              await Bun.sleep(250 * reconnectAttempts);
+              continue;
+            }
+            throw err;
+          }
+        }
+
+        if (abortController.signal.aborted || !lastResult) return;
+
+        const finalText = lastResult.text.trim();
+        this.metrics.connectMs = lastResult.connectMs;
+        this.metrics.flushToCommitMs = lastResult.flushToCommitMs;
+        this.metrics.bytesTransmitted = lastResult.bytesTransmitted;
+        this.metrics.chunksSent = lastResult.chunksSent;
 
         // If a fallback settle timer finalized uncommitted text that wasn't already emitted via onCommittedSegment:
         if (finalText && session.flushedSegments === 0) {
@@ -380,11 +446,10 @@ export class OpenScribeController {
         }
         await session.typingQueue;
 
-        if (finalText) {
-          this.lastTranscript = finalText;
+        if (this.lastTranscript) {
           this.log(
             "info",
-            `Committed (${finalText.length} chars, connect=${result.connectMs ?? "?"}ms, commit=${result.flushToCommitMs ?? "?"}ms)`,
+            `Committed (${this.lastTranscript.length} chars, connect=${lastResult.connectMs ?? "?"}ms, commit=${lastResult.flushToCommitMs ?? "?"}ms)`,
           );
         } else {
           this.log("info", "Session completed with empty transcript.");
@@ -399,6 +464,7 @@ export class OpenScribeController {
           this.activeSession = null;
           this.rmsLevel = 0;
           this.interimText = "";
+          this.unsettledText = "";
           const finishEffects = this.sm.onSessionFinished();
           this.applyEffects(finishEffects);
           this.emitSnapshot();
@@ -434,11 +500,18 @@ export class OpenScribeController {
     session.pushStream.abort(new Error(reason));
     this.rmsLevel = 0;
     this.interimText = "";
+    this.unsettledText = "";
     this.log("info", `Session aborted (${reason}).`);
     this.emitSnapshot();
   }
 
   private async injectText(text: string): Promise<void> {
+    if (this.uiWindowFocused) {
+      // OpenScribe's own Mini UI window has focus: its TranscriptBuffer already receives
+      // committed segments via WebSocket, and skipping uinput prevents injected Space/Enter
+      // keys from accidentally clicking OpenScribe's focused Hands-Free/Stop/Pause buttons!
+      return;
+    }
     const res = await this.inputBackend.typeText(text, this.config.input.typeDelayMs);
     if (!res.injected) {
       this.log("warn", `Transcript ready but not injected (${res.method}): "${text.slice(0, 60)}"`);

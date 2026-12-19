@@ -210,6 +210,9 @@ export async function startApiServer(options: {
             case "toggle-pause":
               controller.dispatch({ type: "toggle_pause" });
               break;
+            case "clear-transcript":
+              controller.clearTranscript();
+              break;
             case "open-ui":
               onOpenUi?.();
               break;
@@ -232,11 +235,20 @@ export async function startApiServer(options: {
         wsClients.add(ws);
         ws.send(JSON.stringify({ type: "state", data: controller.getSnapshot() }));
       },
-      message() {
-        // Clients drive actions over REST API
+      message(_ws, raw) {
+        try {
+          const msg = JSON.parse(String(raw)) as { type?: string; focused?: boolean };
+          if (
+            (msg.type === "ui_window_focus" || msg.type === "ui_textarea_focus") &&
+            typeof msg.focused === "boolean"
+          ) {
+            controller.setUiWindowFocused(msg.focused);
+          }
+        } catch {}
       },
       close(ws) {
         wsClients.delete(ws);
+        if (wsClients.size === 0) controller.setUiWindowFocused(false);
       },
     },
   });

@@ -134,6 +134,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
       audioStream,
       sampleRate,
       commitStrategy,
+      keepaliveIntervalMs,
       signal,
       onState,
       onPartial,
@@ -167,6 +168,9 @@ export class ElevenLabsScribeProvider implements SttProvider {
     }
     if (this.config.noVerbatim) {
       params.set("no_verbatim", "true");
+    }
+    if (keepaliveIntervalMs && keepaliveIntervalMs >= 500 && keepaliveIntervalMs <= 10000) {
+      params.set("keepalive_interval_ms", String(Math.round(keepaliveIntervalMs)));
     }
     for (const term of this.config.keyterms) {
       if (term.trim()) params.append("keyterms", term.trim());
@@ -296,7 +300,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
               } else {
                 partialText = typeof msg.text === "string" ? msg.text : "";
               }
-              onPartial?.(renderJoined(true));
+              onPartial?.(renderJoined(true), partialText);
               return;
             }
             case "committed_transcript":
@@ -307,7 +311,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
 
               if (!speakerLock) {
                 emitFinalSegment(segText);
-                onPartial?.(renderJoined(false));
+                onPartial?.(renderJoined(false), "");
                 if (commitSent) {
                   finish(renderJoined(false));
                 }
@@ -317,7 +321,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
               // Speaker Lock enabled: wait for matching `diarized_transcript` to filter by first speaker.
               // If the committed segment is completely empty (e.g., silence), finish cleanly when committing.
               if (!segText) {
-                onPartial?.(renderJoined(false));
+                onPartial?.(renderJoined(false), "");
                 if (commitSent) {
                   finish(renderJoined(false));
                 }
@@ -347,7 +351,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
                 ? extractSpeakerText(words, lockedSpeakerId)
                 : "";
               emitFinalSegment(filtered);
-              onPartial?.(renderJoined(false));
+              onPartial?.(renderJoined(false), "");
 
               if (commitSent && awaitingDiarizeIndex !== null && idx >= awaitingDiarizeIndex) {
                 finish(renderJoined(false));
@@ -454,8 +458,14 @@ export class ElevenLabsScribeProvider implements SttProvider {
             ? 2500
             : 450;
       settleTimer = setTimeout(() => {
+        if (partialText.trim()) {
+          const leftover = partialText.trim();
+          partialText = "";
+          emitFinalSegment(leftover);
+          onPartial?.(renderJoined(false), "");
+        }
         const finishFn = (ws as unknown as { __finish?: (t: string) => void }).__finish;
-        finishFn?.(renderJoined(commitStrategy !== "manual" && !speakerLock));
+        finishFn?.(renderJoined(false));
       }, settleMs);
 
       return await resultPromise;
