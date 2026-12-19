@@ -1,0 +1,43 @@
+.openscribe-osd-pill {
+  background-color: #111111;
+  border: 2px solid #e05252;
+  border-radius: 8px;
+  padding: 0 12px;
+  spacing: 10px;
+  width: 420px;
+  height: 36px;
+}
+
+.openscribe-osd-pill.ptt {
+  border-color: #e05252;
+}
+
+.openscribe-osd-pill.handsfree {
+  border-color: #4c8ef7;
+}
+
+.openscribe-osd-pill.committing {
+  border-color: #a366f5;
+}
+
+.openscribe-osd-icon {
+  color: #e05252;
+}
+
+.openscribe-osd-pill.ptt .openscribe-osd-icon {
+  color: #e05252;
+}
+
+.openscribe-osd-pill.handsfree .openscribe-osd-icon {
+  color: #4c8ef7;
+}
+
+.openscribe-osd-pill.committing .openscribe-osd-icon {
+  color: #a366f5;
+}
+
+.openscribe-osd-text {
+  color: #f2f2f2;
+  font-size: 13px;
+  font-weight: 400;
+}

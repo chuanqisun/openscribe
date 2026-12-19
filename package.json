@@ -1,0 +1,21 @@
+{
+  "name": "openscribe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight Linux Wayland speech-to-text dictation daemon powered by ElevenLabs Scribe v3 Live",
+  "scripts": {
+    "dev": "bun src/daemon.ts --open-ui",
+    "dev:watch": "bun --watch src/daemon.ts --open-ui",
+    "start": "bun src/daemon.ts",
+    "start:headless": "bun src/daemon.ts --no-tray --no-inputd",
+    "ui": "bun src/ctl.ts open-ui",
+    "ctl": "bun src/ctl.ts",
+    "reload:osd": "gnome-extensions disable openscribe-osd@openscribe.dev && gnome-extensions enable openscribe-osd@openscribe.dev",
+    "build:inputd": "mkdir -p dist && gcc -O2 -Wall -Wextra -o dist/openscribe-inputd native/inputd/openscribe-inputd.c",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  }
+}

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenScribe</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="app">
+      <header class="topbar">
+        <div class="title-group">
+          <span id="status-dot" class="dot idle" aria-hidden="true"></span>
+          <span class="title">OpenScribe</span>
+        </div>
+        <button id="pause-btn" class="btn" type="button">Pause</button>
+      </header>
+
+      <section class="group live">
+        <div class="meter" aria-label="Microphone level">
+          <div id="rms-bar" class="meter-fill"></div>
+        </div>
+        <div id="transcript-box" class="transcript" aria-live="polite">
+          <span class="muted">Hold Super+V to dictate</span>
+        </div>
+        <div class="action-row">
+          <button id="ptt-btn" class="btn btn-primary" type="button">Hold to Talk</button>
+          <button id="handsfree-btn" class="btn" type="button">Hands-Free</button>
+        </div>
+      </section>
+
+      <section class="group form">
+        <div class="row">
+          <label class="field-label" for="api-key-input">API Key</label>
+          <div class="inline">
+            <input
+              id="api-key-input"
+              type="password"
+              placeholder="Enter ElevenLabs API key"
+              autocomplete="new-password"
+            />
+            <button id="save-key-btn" class="btn btn-primary" type="button">Save</button>
+            <button id="clear-key-btn" class="btn" type="button">Clear</button>
+          </div>
+        </div>
+
+        <div class="row">
+          <label class="field-label" for="mic-select">Mic</label>
+          <div class="inline">
+            <select id="mic-select"></select>
+            <button id="refresh-mics-btn" class="btn" type="button">Refresh</button>
+          </div>
+        </div>
+
+        <div class="row">
+          <label class="field-label" for="lang-select">Language</label>
+          <select id="lang-select">
+            <option value="en">English (en)</option>
+            <option value="">Auto-detect</option>
+            <option value="zh">Chinese (zh)</option>
+            <option value="es">Spanish (es)</option>
+            <option value="fr">French (fr)</option>
+            <option value="de">German (de)</option>
+            <option value="ja">Japanese (ja)</option>
+            <option value="ko">Korean (ko)</option>
+            <option value="pt">Portuguese (pt)</option>
+            <option value="it">Italian (it)</option>
+            <option value="nl">Dutch (nl)</option>
+            <option value="pl">Polish (pl)</option>
+            <option value="ru">Russian (ru)</option>
+            <option value="ar">Arabic (ar)</option>
+            <option value="hi">Hindi (hi)</option>
+            <option value="sv">Swedish (sv)</option>
+            <option value="tr">Turkish (tr)</option>
+            <option value="vi">Vietnamese (vi)</option>
+          </select>
+        </div>
+
+        <div class="row">
+          <span class="field-label">Speaker Lock</span>
+          <label class="check" for="speaker-lock-check">
+            <input id="speaker-lock-check" type="checkbox" />
+            <span>First speaker only</span>
+          </label>
+        </div>
+
+        <div class="row">
+          <span class="field-label">Shortcut</span>
+          <div class="shortcut-grid">
+            <select id="mod-select" aria-label="Modifier">
+              <option value="super">Super</option>
+              <option value="ctrl">Ctrl</option>
+              <option value="alt">Alt</option>
+              <option value="shift">Shift</option>
+            </select>
+            <input id="key-input" type="text" maxlength="12" value="v" aria-label="Trigger key" title="Trigger key" />
+            <input id="stop-key-input" type="text" maxlength="12" value="escape" aria-label="Stop key" title="Hands-free stop key" />
+          </div>
+        </div>
+      </section>
+
+      <section class="group form">
+        <div class="row">
+          <span class="field-label">Keyboards</span>
+          <div class="setup-control">
+            <span id="input-setup-status" class="muted">Checking...</span>
+            <button id="input-setup-btn" class="btn" type="button">Install</button>
+          </div>
+        </div>
+
+        <div id="osd-setup-row" class="row">
+          <span class="field-label">GNOME OSD</span>
+          <div class="setup-control">
+            <span id="osd-setup-status" class="muted">Checking...</span>
+            <button id="osd-setup-btn" class="btn" type="button">Install</button>
+          </div>
+        </div>
+
+        <p id="setup-msg" class="setup-msg" hidden></p>
+      </section>
+
+      <details class="group advanced">
+        <summary>Advanced</summary>
+        <div class="form advanced-body">
+          <div class="row">
+            <label class="field-label" for="commit-select">Flush Mode</label>
+            <select id="commit-select">
+              <option value="turn_prediction">Turn Prediction (live)</option>
+              <option value="vad">VAD Silence (live)</option>
+              <option value="manual">Manual (on stop)</option>
+            </select>
+          </div>
+          <div class="row">
+            <label class="field-label" for="model-input">Model</label>
+            <input id="model-input" type="text" value="scribe_v3_live" />
+          </div>
+          <div class="row">
+            <span class="field-label">Clean Text</span>
+            <label class="check" for="noverbatim-check">
+              <input id="noverbatim-check" type="checkbox" />
+              <span>Strip fillers (no_verbatim)</span>
+            </label>
+          </div>
+          <div id="log-list" class="logs" aria-label="Activity log"></div>
+        </div>
+      </details>
+    </main>
+    <script type="module" src="./app.ts"></script>
+  </body>
+</html>

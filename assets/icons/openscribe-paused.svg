@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <defs>
+    <mask id="slash-cut">
+      <rect width="24" height="24" fill="#ffffff"/>
+      <line x1="3" y1="3" x2="21" y2="21" stroke="#000000" stroke-width="5.2" stroke-linecap="round"/>
+    </mask>
+  </defs>
+  <g mask="url(#slash-cut)">
+    <rect x="9" y="3" width="6" height="11" rx="3" fill="#9a9a9a"/>
+    <path d="M6 11a6 6 0 0 0 12 0" fill="none" stroke="#9a9a9a" stroke-width="2" stroke-linecap="round"/>
+    <line x1="12" y1="17" x2="12" y2="21" stroke="#9a9a9a" stroke-width="2" stroke-linecap="round"/>
+    <line x1="9" y1="21" x2="15" y2="21" stroke="#9a9a9a" stroke-width="2" stroke-linecap="round"/>
+  </g>
+  <line x1="4" y1="4" x2="20" y2="20" stroke="#e5e5e5" stroke-width="2.2" stroke-linecap="round"/>
+</svg>

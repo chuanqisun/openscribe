@@ -1,0 +1,7 @@
+{
+  "uuid": "openscribe-osd@openscribe.dev",
+  "name": "OpenScribe Floating OSD",
+  "description": "Click-through, non-focus-stealing bottom-center floating HUD showing OpenScribe listening status, mic level, and live interim transcript on GNOME Wayland.",
+  "shell-version": ["48", "49", "50"],
+  "version": 1
+}
