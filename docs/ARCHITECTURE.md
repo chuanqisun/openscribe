@@ -149,7 +149,7 @@ Modeled directly on [`chuanqisun/code/half-duplex-transcription`](https://github
   - Auto-sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` if `/proc/driver/nvidia` exists.
 - **Tray (`shell/tray.gjs`):**
   - Connects to the daemon over stdin/stdout NDJSON (zero port/auth plumbing, dies cleanly with daemon).
-  - Uses preinstalled `AyatanaAppIndicator3` (talking to `org.kde.StatusNotifierWatcher` via `ubuntu-appindicators@ubuntu.com`), exposing state icons (`idle`, `listening`, `committing`, `paused`, `error`), `XAyatanaLabel` top-bar live text, middle-click Pause/Resume, and menu (Open Mini UI, Toggle Hands-Free, Pause/Resume, Microphone selector, Quit).
+  - Pure `Gio.DBus` implementation of `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` (zero GTK3, zero deprecated `libayatana`), exposing state icons (`idle`, `ptt`, `handsfree`, `committing`, `paused`, `error`), `XAyatanaLabel` top-bar live text, middle-click Pause/Resume, and nested submenus mirroring the Main App's Dictation model (Speakers, Language + Secondary + Mid-sentence switching, Flush Mode, Strip Fillers).
 - **3-Tier Non-Focus-Stealing OSD (Live Status + RMS Level + Interim Transcript):**
   1. **GNOME Shell 48–50 (`shell/gnome-osd/`):** ~120 LOC ESM extension rendering a click-through `St.BoxLayout` bottom-center pill inside `Main.uiGroup` over all windows (including fullscreen), driven by daemon HTTP/WS or Session D-Bus. Zero focus steal.
   2. **Sway / Hyprland / Niri / KDE Plasma 6:** Thin GJS `gtk4-layer-shell` (`Layer.OVERLAY`, `KeyboardMode.NONE`) script subscribing to the same daemon state stream.

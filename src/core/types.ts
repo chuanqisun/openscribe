@@ -187,7 +187,16 @@ export interface CommittedSegmentEvent {
   text: string;
 }
 
-export interface StateSnapshot {
+export interface DictationOptions {
+  speakerMode: SpeakerMode;
+  language: string;
+  secondaryLanguage: string;
+  multilangMode: boolean;
+  commitStrategy: CommitStrategy;
+  noVerbatim: boolean;
+}
+
+export interface StateSnapshot extends DictationOptions {
   state: DictationState;
   mode: TriggerMode | null;
   paused: boolean;
@@ -203,12 +212,6 @@ export interface StateSnapshot {
   secretStatus: SecretStatus;
   metrics: DictationMetrics;
   activeDeviceId: string;
-  speakerMode: SpeakerMode;
-  language: string;
-  secondaryLanguage: string;
-  multilangMode: boolean;
-  commitStrategy: CommitStrategy;
-  noVerbatim: boolean;
 }
 
 /** Semantic events sent from any hotkey backend (openscribe-inputd, portal, CLI, UI). */

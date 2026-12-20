@@ -28,6 +28,12 @@ export interface SpeakerRun {
   text: string;
 }
 
+interface FormatCursor {
+  hasOutput: boolean;
+  speakerId: string | null;
+  tail: string;
+}
+
 const WS_CONNECTING = 0;
 const WS_OPEN = 1;
 const utf8Decoder = new TextDecoder();
@@ -36,8 +42,6 @@ function defaultWebSocketFactory(
   url: string,
   options?: { headers?: Record<string, string> },
 ): WebSocketLike {
-  // Bun's native WebSocket supports custom upgrade headers (`xi-api-key`),
-  // skipping the single-use-token HTTP roundtrip required by browsers.
   const WS = WebSocket as unknown as new (
     url: string,
     opts?: { headers?: Record<string, string> },
@@ -48,47 +52,11 @@ function defaultWebSocketFactory(
 /** Finds the first speaker_id associated with an actual spoken word token. */
 export function findFirstSpeakerId(words: ScribeWordToken[]): string | null {
   for (const w of words) {
-    if (!w.speaker_id || w.type === "spacing" || w.type === "audio_event") continue;
-    if (w.text?.trim()) return w.speaker_id;
+    if (w.speaker_id && w.type !== "spacing" && w.type !== "audio_event" && w.text?.trim()) {
+      return w.speaker_id;
+    }
   }
   return null;
-}
-
-/**
- * Extracts clean text spoken ONLY by `lockedSpeakerId` from ElevenLabs Scribe v3
- * `words[]` tokens, preserving spacing within contiguous runs and inserting a
- * single space between separated runs if another speaker interjected.
- */
-export function extractSpeakerText(
-  words: ScribeWordToken[],
-  lockedSpeakerId: string | null,
-): string {
-  if (!lockedSpeakerId || !words.length) return "";
-  const hasExplicitSpacing = words.some((w) => w.type === "spacing");
-  let out = "";
-  let inLockedRun = false;
-
-  for (const w of words) {
-    if (w.type === "audio_event") continue;
-    if (w.type === "spacing") {
-      if (inLockedRun && w.speaker_id === lockedSpeakerId && w.text) out += w.text;
-      continue;
-    }
-    const token = w.text ?? "";
-    if (!token.trim()) continue;
-
-    if (w.speaker_id === lockedSpeakerId) {
-      if (out.length > 0 && !/\s$/.test(out) && (!hasExplicitSpacing || !inLockedRun)) {
-        out += " ";
-      }
-      out += hasExplicitSpacing ? token : token.trim();
-      inLockedRun = true;
-    } else {
-      inLockedRun = false;
-    }
-  }
-
-  return out.trim();
 }
 
 /** Formats a speaker ID into an inferred name (if known) or friendly 1-based label. */
@@ -96,14 +64,11 @@ export function formatSpeakerLabel(
   speakerId: string | null,
   speakerNames: Record<string, string>,
 ): string {
-  if (speakerId) {
-    const inferred = speakerNames[speakerId]?.trim();
-    if (inferred) return inferred;
-    const match = speakerId.match(/^speaker_(\d+)$/i);
-    if (match) return `Speaker ${Number(match[1]) + 1}`;
-    return speakerId;
-  }
-  return "Speaker";
+  if (!speakerId) return "Speaker";
+  const inferred = speakerNames[speakerId]?.trim();
+  if (inferred) return inferred;
+  const match = speakerId.match(/^speaker_(\d+)$/i);
+  return match ? `Speaker ${Number(match[1]) + 1}` : speakerId;
 }
 
 /**
@@ -134,11 +99,7 @@ export function extractSpeakerRuns(
       const last = runs[runs.length - 1];
 
       if (last && last.speakerId === speakerId) {
-        if (hasExplicitSpacing) {
-          last.text += pendingSpace + tok;
-        } else {
-          last.text += (needsLeadingSpace(last.text, tok) ? " " : "") + tok;
-        }
+        last.text += (hasExplicitSpacing ? pendingSpace : needsLeadingSpace(last.text, tok) ? " " : "") + tok;
       } else {
         runs.push({ speakerId, text: tok.trimStart() });
       }
@@ -154,20 +115,52 @@ export function extractSpeakerRuns(
   return fallback ? [{ speakerId: null, text: fallback }] : [];
 }
 
+/** Extracts clean text spoken ONLY by `lockedSpeakerId` from `words[]` tokens. */
+export function extractSpeakerText(
+  words: ScribeWordToken[],
+  lockedSpeakerId: string | null,
+): string {
+  if (!lockedSpeakerId || !words.length) return "";
+  let out = "";
+  for (const r of extractSpeakerRuns(words)) {
+    if (r.speakerId !== lockedSpeakerId) continue;
+    out += (needsLeadingSpace(out, r.text) ? " " : "") + r.text;
+  }
+  return out.trim();
+}
+
+function appendFormattedRuns(
+  runs: SpeakerRun[],
+  cursor: FormatCursor,
+  speakerNames: Record<string, string>,
+): string {
+  let out = "";
+  for (const r of runs) {
+    const effId = r.speakerId ?? cursor.speakerId;
+    if (!cursor.hasOutput) {
+      out += `${formatSpeakerLabel(effId, speakerNames)}: ${r.text}`;
+    } else if (effId !== cursor.speakerId) {
+      out += `\n${formatSpeakerLabel(effId, speakerNames)}: ${r.text}`;
+    } else {
+      out += (needsLeadingSpace(cursor.tail, r.text) ? " " : "") + r.text;
+    }
+    cursor.hasOutput = true;
+    cursor.speakerId = effId;
+    cursor.tail = r.text;
+  }
+  return out;
+}
+
 /**
  * Tracks realtime diarized transcript history for `everyone_with_names` mode:
- * - Stores structured committed & partial speaker runs.
- * - Retroactively rewrites speaker IDs on `speakers_merged` (supporting chained merges).
- * - Retroactively updates display labels whenever `speaker_names` arrives.
- * - Computes incremental forward-only deltas for OS uinput injection on speaker changes.
+ * retroactively applies chained `speakers_merged` and `speaker_names` updates
+ * while emitting incremental forward-only deltas for OS text injection.
  */
 export class DiarizedTranscriptState {
   private runs: SpeakerRun[] = [];
   private partialRuns: SpeakerRun[] = [];
   private speakerNames: Record<string, string> = {};
-  private hasInjected = false;
-  private lastInjectedSpeakerId: string | null = null;
-  private lastInjectedTail = "";
+  private injectCursor: FormatCursor = { hasOutput: false, speakerId: null, tail: "" };
 
   private collapseSettled(): SpeakerRun[] {
     const collapsed: SpeakerRun[] = [];
@@ -183,61 +176,35 @@ export class DiarizedTranscriptState {
     return collapsed;
   }
 
-  renderSettled(): string {
-    return this.collapseSettled()
-      .map((turn) => `${formatSpeakerLabel(turn.speakerId, this.speakerNames)}: ${turn.text}`)
+  private formatTurns(turns: SpeakerRun[]): string {
+    return turns
+      .map((t) => `${formatSpeakerLabel(t.speakerId, this.speakerNames)}: ${t.text}`)
       .join("\n");
+  }
+
+  renderSettled(): string {
+    return this.formatTurns(this.collapseSettled());
   }
 
   renderPreview(): { fullPreview: string; unsettledSuffix: string } {
     const settledTurns = this.collapseSettled();
-    const settledText = settledTurns
-      .map((turn) => `${formatSpeakerLabel(turn.speakerId, this.speakerNames)}: ${turn.text}`)
-      .join("\n");
-
+    const settledText = this.formatTurns(settledTurns);
     if (this.partialRuns.length === 0) {
       return { fullPreview: settledText, unsettledSuffix: "" };
     }
-
-    let prevSpeaker: string | null = settledTurns[settledTurns.length - 1]?.speakerId ?? null;
-    let prevTail = settledTurns[settledTurns.length - 1]?.text ?? "";
-    let hasOutput = settledTurns.length > 0;
-    let suffix = "";
-
-    for (const r of this.partialRuns) {
-      const effId = r.speakerId ?? prevSpeaker;
-      if (!hasOutput) {
-        suffix += `${formatSpeakerLabel(effId, this.speakerNames)}: ${r.text}`;
-      } else if (effId !== prevSpeaker) {
-        suffix += `\n${formatSpeakerLabel(effId, this.speakerNames)}: ${r.text}`;
-      } else {
-        suffix += (needsLeadingSpace(prevTail, r.text) ? " " : "") + r.text;
-      }
-      hasOutput = true;
-      prevSpeaker = effId;
-      prevTail = r.text;
-    }
-
+    const last = settledTurns[settledTurns.length - 1];
+    const suffix = appendFormattedRuns(
+      this.partialRuns,
+      { hasOutput: settledTurns.length > 0, speakerId: last?.speakerId ?? null, tail: last?.text ?? "" },
+      this.speakerNames,
+    );
     return { fullPreview: settledText + suffix, unsettledSuffix: suffix };
   }
 
   private commitRuns(incoming: SpeakerRun[]): { delta: string; fullText: string } {
     if (incoming.length === 0) return { delta: "", fullText: this.renderSettled() };
-    let delta = "";
-    for (const r of incoming) {
-      this.runs.push({ ...r });
-      const effId = r.speakerId ?? this.lastInjectedSpeakerId;
-      if (!this.hasInjected) {
-        delta += `${formatSpeakerLabel(effId, this.speakerNames)}: ${r.text}`;
-      } else if (effId !== this.lastInjectedSpeakerId) {
-        delta += `\n${formatSpeakerLabel(effId, this.speakerNames)}: ${r.text}`;
-      } else {
-        delta += (needsLeadingSpace(this.lastInjectedTail, r.text) ? " " : "") + r.text;
-      }
-      this.hasInjected = true;
-      this.lastInjectedSpeakerId = effId;
-      this.lastInjectedTail = r.text;
-    }
+    for (const r of incoming) this.runs.push({ ...r });
+    const delta = appendFormattedRuns(incoming, this.injectCursor, this.speakerNames);
     return { delta, fullText: this.renderSettled() };
   }
 
@@ -265,21 +232,15 @@ export class DiarizedTranscriptState {
     toId: string,
   ): { changed: boolean; fullText: string; preview: { fullPreview: string; unsettledSuffix: string } } {
     let changed = false;
-    for (const r of this.runs) {
-      if (r.speakerId === fromId) {
-        r.speakerId = toId;
-        changed = true;
+    for (const list of [this.runs, this.partialRuns]) {
+      for (const r of list) {
+        if (r.speakerId === fromId) {
+          r.speakerId = toId;
+          changed = true;
+        }
       }
     }
-    for (const r of this.partialRuns) {
-      if (r.speakerId === fromId) {
-        r.speakerId = toId;
-        changed = true;
-      }
-    }
-    if (this.lastInjectedSpeakerId === fromId) {
-      this.lastInjectedSpeakerId = toId;
-    }
+    if (this.injectCursor.speakerId === fromId) this.injectCursor.speakerId = toId;
     if (this.speakerNames[fromId] && !this.speakerNames[toId]) {
       this.speakerNames[toId] = this.speakerNames[fromId]!;
       delete this.speakerNames[fromId];
@@ -306,15 +267,8 @@ export class DiarizedTranscriptState {
 
 /**
  * ElevenLabs Scribe v3 Live WebSocket driver:
- * 1. Connects in parallel with T=0 ms mic capture (audio buffers in ReadableStream).
- * 2. Authenticates directly via `xi-api-key` upgrade header (or optional single-use token).
- * 3. Drains pre-connection buffered PCM on `session_started`, then streams live chunks.
- * 4. Uses 1-chunk lookbehind (`held`) so stopping attaches `commit: true` to the final chunk.
- * 5. Supports 3 speaker modes:
- *    - `everyone`: direct transcription with zero diarization delay
- *    - `only_me`: `diarize=true`, locks onto first speaker and follows `speakers_merged`
- *    - `everyone_with_names`: `diarize=true&infer_speaker_names=true`, labels speaker changes
- *      and retroactively applies `speakers_merged` + `speaker_names` updates
+ * parallel T=0 ms mic buffering, direct `xi-api-key` upgrade header, 1-chunk
+ * lookbehind `commit: true` flush, and 3 speaker modes (`everyone` / `only_me` / `everyone_with_names`).
  */
 export class ElevenLabsScribeProvider implements SttProvider {
   readonly id = "elevenlabs_scribe_v3_live";
@@ -335,6 +289,44 @@ export class ElevenLabsScribeProvider implements SttProvider {
     this.config = { ...config };
   }
 
+  private buildQueryParams(
+    sampleRate: number,
+    commitStrategy: string,
+    speakerMode: SpeakerMode,
+    keepaliveIntervalMs?: number,
+  ): URLSearchParams {
+    const modelId = this.config.modelId || "scribe_v3_live";
+    const params = new URLSearchParams({
+      model_id: modelId,
+      audio_format: `pcm_${sampleRate}`,
+      commit_strategy: commitStrategy,
+    });
+
+    const primaryParts = (this.config.language ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    const primaryLang = primaryParts[0] ?? "";
+    if (primaryLang) {
+      params.set("language_code", primaryLang);
+      const secondaryList = [
+        ...primaryParts.slice(1),
+        ...(this.config.secondaryLanguage ?? "").split(",").map((s) => s.trim()).filter(Boolean),
+      ];
+      for (const sec of new Set(secondaryList)) {
+        if (sec !== primaryLang) params.append("secondary_languages", sec);
+      }
+    }
+    if (this.config.multilangMode && modelId === "scribe_v3_live") params.set("multilang_mode", "true");
+    if (speakerMode !== "everyone") params.set("diarize", "true");
+    if (speakerMode === "everyone_with_names") params.set("infer_speaker_names", "true");
+    if (this.config.noVerbatim) params.set("no_verbatim", "true");
+    if (keepaliveIntervalMs && keepaliveIntervalMs >= 500 && keepaliveIntervalMs <= 10000) {
+      params.set("keepalive_interval_ms", String(Math.round(keepaliveIntervalMs)));
+    }
+    for (const term of this.config.keyterms) {
+      if (term.trim()) params.append("keyterms", term.trim());
+    }
+    return params;
+  }
+
   async transcribeStream(options: TranscribeStreamOptions): Promise<TranscribeResult> {
     const startTs = performance.now();
     const {
@@ -352,49 +344,16 @@ export class ElevenLabsScribeProvider implements SttProvider {
     } = options;
 
     const trimmedKey = apiKey.trim();
-    if (!trimmedKey) {
-      throw new Error("ElevenLabs API key is not configured.");
-    }
+    if (!trimmedKey) throw new Error("ElevenLabs API key is not configured.");
 
     const speakerMode: SpeakerMode = this.config.speakerMode ?? "everyone";
     const diarizeEnabled = speakerMode !== "everyone";
     const namedMode = speakerMode === "everyone_with_names";
     const onlyMeMode = speakerMode === "only_me";
 
-    const modelId = this.config.modelId || "scribe_v3_live";
-    const params = new URLSearchParams({
-      model_id: modelId,
-      audio_format: `pcm_${sampleRate}`,
-      commit_strategy: commitStrategy,
-    });
-
-    const primaryParts = (this.config.language ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-    const primaryLang = primaryParts[0] ?? "";
-    if (primaryLang) {
-      params.set("language_code", primaryLang);
-      const secondaryCandidates = [
-        ...primaryParts.slice(1),
-        ...(this.config.secondaryLanguage ?? "").split(",").map((s) => s.trim()).filter(Boolean),
-      ];
-      for (const sec of new Set(secondaryCandidates)) {
-        if (sec !== primaryLang) params.append("secondary_languages", sec);
-      }
-    }
-    if (this.config.multilangMode && modelId === "scribe_v3_live") {
-      params.set("multilang_mode", "true");
-    }
-    if (diarizeEnabled) params.set("diarize", "true");
-    if (namedMode) params.set("infer_speaker_names", "true");
-    if (this.config.noVerbatim) params.set("no_verbatim", "true");
-    if (keepaliveIntervalMs && keepaliveIntervalMs >= 500 && keepaliveIntervalMs <= 10000) {
-      params.set("keepalive_interval_ms", String(Math.round(keepaliveIntervalMs)));
-    }
-    for (const term of this.config.keyterms) {
-      if (term.trim()) params.append("keyterms", term.trim());
-    }
-
-    let wsHeaders: Record<string, string> | undefined;
+    const params = this.buildQueryParams(sampleRate, commitStrategy, speakerMode, keepaliveIntervalMs);
     const host = this.config.endpoint.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+    let wsHeaders: Record<string, string> | undefined;
 
     if (this.config.authMode === "token" && !this.wsBaseUrlOverride) {
       onState?.("fetching_token");
@@ -403,9 +362,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
         headers: { "xi-api-key": trimmedKey },
         signal,
       });
-      if (!resp.ok) {
-        throw new Error(`ElevenLabs token HTTP ${resp.status}: ${await resp.text()}`);
-      }
+      if (!resp.ok) throw new Error(`ElevenLabs token HTTP ${resp.status}: ${await resp.text()}`);
       const data = (await resp.json()) as { token?: string };
       if (!data.token) throw new Error("ElevenLabs single-use token response missing token");
       params.set("token", data.token);
@@ -419,7 +376,6 @@ export class ElevenLabsScribeProvider implements SttProvider {
 
     let markReady!: () => void;
     const ready = new Promise<void>((r) => (markReady = r));
-
     let markSettled!: () => void;
     const settledDone = new Promise<void>((r) => (markSettled = r));
 
@@ -448,14 +404,13 @@ export class ElevenLabsScribeProvider implements SttProvider {
         .filter(Boolean)
         .join(" ");
 
-    const currentFinalText = (): string =>
-      namedMode ? diarized.renderSettled() : renderJoined(false);
+    const currentFinalText = (): string => (namedMode ? diarized.renderSettled() : renderJoined(false));
 
-    const emitFinalSegment = (segText: string) => {
-      const cleaned = segText.trim();
-      if (!cleaned) return;
-      segments.push(cleaned);
-      onCommittedSegment?.(cleaned);
+    const emitSegment = (segText: string, trim = true) => {
+      const out = trim ? segText.trim() : segText;
+      if (!out.trim()) return;
+      segments.push(out);
+      onCommittedSegment?.(out);
     };
 
     const sendChunk = (bytes: Uint8Array, commit: boolean) => {
@@ -504,10 +459,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
 
       ws.onmessage = (ev) => {
         try {
-          const raw =
-            typeof ev.data === "string"
-              ? ev.data
-              : utf8Decoder.decode(ev.data as ArrayBuffer);
+          const raw = typeof ev.data === "string" ? ev.data : utf8Decoder.decode(ev.data as ArrayBuffer);
           const msg = JSON.parse(raw) as Record<string, unknown>;
           const msgType = typeof msg.message_type === "string" ? msg.message_type : "";
 
@@ -545,18 +497,16 @@ export class ElevenLabsScribeProvider implements SttProvider {
               partialText = "";
 
               if (!diarizeEnabled) {
-                emitFinalSegment(segText);
+                emitSegment(segText);
                 onPartial?.(renderJoined(false), "");
                 if (commitSent) finishSession(renderJoined(false));
                 return;
               }
-
               if (!segText) {
                 onPartial?.(currentFinalText(), "");
                 if (commitSent) finishSession(currentFinalText());
                 return;
               }
-
               if (commitSent) {
                 if (diarizedDone.has(idx)) finishSession(currentFinalText());
                 else awaitingDiarizeIndex = idx;
@@ -570,27 +520,20 @@ export class ElevenLabsScribeProvider implements SttProvider {
               diarizedDone.add(idx);
               const words = Array.isArray(msg.words) ? (msg.words as ScribeWordToken[]) : [];
               const fallbackText = typeof msg.text === "string" ? msg.text : "";
+              partialText = "";
 
               if (namedMode) {
                 const { delta, fullText } = diarized.addCommitted(words, fallbackText);
-                partialText = "";
-                if (delta) {
-                  segments.push(delta);
-                  onCommittedSegment?.(delta);
-                }
+                emitSegment(delta, false);
                 onTranscriptUpdate?.(fullText);
                 onPartial?.(fullText, "");
-                if (commitSent && awaitingDiarizeIndex !== null && idx >= awaitingDiarizeIndex) {
-                  finishSession(fullText);
-                }
-                return;
+              } else {
+                if (!lockedSpeakerId) lockedSpeakerId = findFirstSpeakerId(words);
+                emitSegment(lockedSpeakerId ? extractSpeakerText(words, lockedSpeakerId) : "");
+                onPartial?.(renderJoined(false), "");
               }
-
-              if (!lockedSpeakerId) lockedSpeakerId = findFirstSpeakerId(words);
-              emitFinalSegment(lockedSpeakerId ? extractSpeakerText(words, lockedSpeakerId) : "");
-              onPartial?.(renderJoined(false), "");
               if (commitSent && awaitingDiarizeIndex !== null && idx >= awaitingDiarizeIndex) {
-                finishSession(renderJoined(false));
+                finishSession(currentFinalText());
               }
               return;
             }
@@ -599,7 +542,6 @@ export class ElevenLabsScribeProvider implements SttProvider {
               const fromId = typeof msg.from_speaker_id === "string" ? msg.from_speaker_id : "";
               const toId = typeof msg.to_speaker_id === "string" ? msg.to_speaker_id : "";
               if (!fromId || !toId) return;
-
               if (onlyMeMode && lockedSpeakerId === fromId) {
                 lockedSpeakerId = toId;
               } else if (namedMode) {
@@ -650,7 +592,6 @@ export class ElevenLabsScribeProvider implements SttProvider {
       };
     });
 
-    // Avoid unhandled rejection noise if stream loop exits before `await resultPromise`.
     resultPromise.catch(() => {});
 
     const reader = audioStream.getReader();
@@ -663,31 +604,19 @@ export class ElevenLabsScribeProvider implements SttProvider {
 
       while (!settled && ws.readyState === WS_OPEN) {
         const readPromise = reader.read();
-        readPromise.catch(() => {}); // Prevent unhandled rejection if releaseLock() aborts pending read
+        readPromise.catch(() => {});
         const next = await Promise.race([readPromise, settledDone.then(() => null)]);
-        if (!next || next.done) break;
-        if (settled || ws.readyState !== WS_OPEN) break;
+        if (!next || next.done || settled || ws.readyState !== WS_OPEN) break;
 
-        const value = next.value;
-        if (!value?.byteLength) continue;
-        totalInputBytes += value.byteLength;
+        if (!next.value?.byteLength) continue;
+        totalInputBytes += next.value.byteLength;
         if (held) sendChunk(held, false);
-        held = value;
+        held = next.value;
       }
 
-      if (settled || ws.readyState !== WS_OPEN) {
-        return await resultPromise;
-      }
-
+      if (settled || ws.readyState !== WS_OPEN) return await resultPromise;
       if (totalInputBytes === 0) {
-        return {
-          text: "",
-          segments: [],
-          connectMs,
-          flushToCommitMs: 0,
-          bytesTransmitted: 0,
-          chunksSent: 0,
-        };
+        return { text: "", segments: [], connectMs, flushToCommitMs: 0, bytesTransmitted: 0, chunksSent: 0 };
       }
 
       commitSent = true;
@@ -703,40 +632,28 @@ export class ElevenLabsScribeProvider implements SttProvider {
             ? 2500
             : 450;
       settleTimer = setTimeout(() => {
-        if (namedMode) {
-          if (diarized.hasPartial()) {
-            const { delta, fullText } = diarized.flushPendingPartial();
-            partialText = "";
-            if (delta) {
-              segments.push(delta);
-              onCommittedSegment?.(delta);
-            }
-            onTranscriptUpdate?.(fullText);
-            onPartial?.(fullText, "");
-          }
-          finishSession(diarized.renderSettled());
-          return;
-        }
-        if (partialText.trim()) {
+        if (namedMode && diarized.hasPartial()) {
+          const { delta, fullText } = diarized.flushPendingPartial();
+          partialText = "";
+          emitSegment(delta, false);
+          onTranscriptUpdate?.(fullText);
+          onPartial?.(fullText, "");
+        } else if (!namedMode && partialText.trim()) {
           const leftover = partialText.trim();
           partialText = "";
-          emitFinalSegment(leftover);
+          emitSegment(leftover);
           onPartial?.(renderJoined(false), "");
         }
-        finishSession(renderJoined(false));
+        finishSession(currentFinalText());
       }, settleMs);
 
       return await resultPromise;
     } finally {
       if (settleTimer) clearTimeout(settleTimer);
       if (onAbortRef) signal?.removeEventListener("abort", onAbortRef);
-      try {
-        reader.releaseLock();
-      } catch {}
+      try { reader.releaseLock(); } catch {}
       ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
-      if (ws.readyState === WS_OPEN || ws.readyState === WS_CONNECTING) {
-        ws.close(1000, "done");
-      }
+      if (ws.readyState === WS_OPEN || ws.readyState === WS_CONNECTING) ws.close(1000, "done");
     }
   }
 }

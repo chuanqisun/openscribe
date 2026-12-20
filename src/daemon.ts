@@ -4,7 +4,7 @@ import { probeAudioBackend } from "./audio/fallbacks.ts";
 import { loadConfig } from "./core/config.ts";
 import { OpenScribeController } from "./core/controller.ts";
 import { latestWords } from "./core/format.ts";
-import { createLineParser, joinPath, pathExists } from "./core/paths.ts";
+import { joinPath, pathExists, readStreamLines } from "./core/paths.ts";
 import {
   ensureRuntimeAssets,
   getAppRoot,
@@ -16,8 +16,7 @@ import { resolveAppVersion } from "./core/setup.ts";
 import {
   SUPPORTED_LANGUAGES,
   isActiveDictationState,
-  type CommitStrategy,
-  type SpeakerMode,
+  type DictationOptions,
 } from "./core/types.ts";
 import { runCtl } from "./ctl.ts";
 import { IbusTextInjector } from "./input/ibus-injector.ts";
@@ -138,12 +137,12 @@ async function startTrayHelper(
     stderr: "inherit",
   });
 
-  const writeTray = (obj: Record<string, unknown>) => {
+  const writeTrayLine = (line: string) => {
     if (!trayProc || trayProc.exitCode !== null) return;
-    try { (trayProc.stdin as { write(data: string): void } | undefined)?.write(JSON.stringify(obj) + "\n"); } catch {}
+    try { (trayProc.stdin as { write(data: string): void } | undefined)?.write(line + "\n"); } catch {}
   };
 
-  writeTray({ type: "init", languages: SUPPORTED_LANGUAGES });
+  writeTrayLine(JSON.stringify({ type: "init", languages: SUPPORTED_LANGUAGES }));
 
   let lastPayload = "";
   const pushTrayState = (snap: ReturnType<OpenScribeController["getSnapshot"]>) => {
@@ -167,47 +166,25 @@ async function startTrayHelper(
     });
     if (payload === lastPayload) return;
     lastPayload = payload;
-    try { (trayProc.stdin as { write(data: string): void } | undefined)?.write(payload + "\n"); } catch {}
+    writeTrayLine(payload);
   };
   const unsub = controller.subscribe(pushTrayState);
   pushTrayState(controller.getSnapshot());
 
-  const stdout = trayProc.stdout;
-  if (stdout && typeof stdout !== "number") {
-    type DictationPatch = {
-      speakerMode?: SpeakerMode;
-      language?: string;
-      secondaryLanguage?: string;
-      multilangMode?: boolean;
-      commitStrategy?: CommitStrategy;
-      noVerbatim?: boolean;
-    };
-    type TrayMsg = { action?: string; activationToken?: string; patch?: DictationPatch };
-    const handlers: Record<string, (msg: TrayMsg) => void> = {
-      "open-ui": (m) => actions.openUi(m.activationToken),
-      "toggle-pause": () => controller.dispatch({ type: "toggle_pause" }),
-      "handsfree-toggle": () => controller.dispatch({ type: "handsfree_toggle" }),
-      "update-dictation": (m) => { if (m.patch) void controller.updateDictationOptions(m.patch); },
-      quit: () => actions.quit(),
-    };
-    const parser = createLineParser((line) => {
-      try {
-        const msg = JSON.parse(line) as TrayMsg;
-        if (msg.action) handlers[msg.action]?.(msg);
-      } catch {}
-    });
-
-    void (async () => {
-      const reader = stdout.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) parser.push(value);
-        }
-      } catch {}
-    })();
-  }
+  type TrayMsg = { action?: string; activationToken?: string; patch?: Partial<DictationOptions> };
+  const handlers: Record<string, (msg: TrayMsg) => void> = {
+    "open-ui": (m) => actions.openUi(m.activationToken),
+    "toggle-pause": () => controller.dispatch({ type: "toggle_pause" }),
+    "handsfree-toggle": () => controller.dispatch({ type: "handsfree_toggle" }),
+    "update-dictation": (m) => { if (m.patch) void controller.updateDictationOptions(m.patch); },
+    quit: () => actions.quit(),
+  };
+  readStreamLines(trayProc.stdout, (line) => {
+    try {
+      const msg = JSON.parse(line) as TrayMsg;
+      if (msg.action) handlers[msg.action]?.(msg);
+    } catch {}
+  });
 
   return () => {
     unsub();

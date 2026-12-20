@@ -1,4 +1,4 @@
-import { createLineParser, joinPath } from "../core/paths.ts";
+import { joinPath, readStreamLines } from "../core/paths.ts";
 import { getAppRoot } from "../core/runtime.ts";
 import type { InputBackend, TextInjectionResult, TextInjector } from "./backend.ts";
 
@@ -158,10 +158,7 @@ export class IbusTextInjector implements TextInjector {
   }
 
   private readStdout(proc: ReturnType<typeof Bun.spawn>): void {
-    const stdout = proc.stdout;
-    if (!stdout || typeof stdout === "number") return;
-
-    const parser = createLineParser((line) => {
+    readStreamLines(proc.stdout, (line) => {
       try {
         const msg = JSON.parse(line) as IbusReply;
         if (typeof msg.ready === "boolean") {
@@ -180,17 +177,6 @@ export class IbusTextInjector implements TextInjector {
         }
       } catch {}
     });
-
-    void (async () => {
-      const reader = stdout.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) parser.push(value);
-        }
-      } catch {}
-    })();
   }
 
   private writeLine(obj: Record<string, unknown>): boolean {

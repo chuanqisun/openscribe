@@ -548,7 +548,7 @@ describe("OpenScribeController live segment flushing", () => {
       await controller.init();
       expect(controller.getSnapshot().speakerMode).toBe("everyone");
 
-      await controller.setSpeakerMode("everyone_with_names");
+      await controller.updateDictationOptions({ speakerMode: "everyone_with_names" });
       expect(controller.getSnapshot().speakerMode).toBe("everyone_with_names");
 
       await controller.updateDictationOptions({

@@ -85,3 +85,22 @@ export function createLineParser(onLine: (line: string) => void): {
     },
   };
 }
+
+/** Consumes a child-process UTF-8 stdout stream line-by-line until EOF. */
+export function readStreamLines(
+  stream: ReadableStream<Uint8Array> | number | undefined,
+  onLine: (line: string) => void,
+): void {
+  if (!stream || typeof stream === "number") return;
+  const parser = createLineParser(onLine);
+  void (async () => {
+    const reader = stream.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) parser.push(value);
+      }
+    } catch {}
+  })();
+}

@@ -5,14 +5,13 @@ import type { SecretStore } from "./secrets.ts";
 import { DictationStateMachine } from "./state-machine.ts";
 import type {
   AudioDevice,
-  CommitStrategy,
   CommittedSegmentEvent,
   DictationMetrics,
+  DictationOptions,
   HotkeyInputEvent,
   LogEntry,
   OpenScribeConfig,
   SecretStatus,
-  SpeakerMode,
   StateMachineEffect,
   StateSnapshot,
   TriggerMode,
@@ -140,14 +139,7 @@ export class OpenScribeController {
     return this.getConfig();
   }
 
-  async updateDictationOptions(patch: {
-    speakerMode?: SpeakerMode;
-    language?: string;
-    secondaryLanguage?: string;
-    multilangMode?: boolean;
-    commitStrategy?: CommitStrategy;
-    noVerbatim?: boolean;
-  }): Promise<OpenScribeConfig> {
+  async updateDictationOptions(patch: Partial<DictationOptions>): Promise<OpenScribeConfig> {
     const next = { ...this.config.elevenlabs };
     if (isSpeakerMode(patch.speakerMode)) next.speakerMode = patch.speakerMode;
     if (typeof patch.language === "string") next.language = patch.language.trim();
@@ -159,13 +151,6 @@ export class OpenScribeController {
     }
     if (typeof patch.noVerbatim === "boolean") next.noVerbatim = patch.noVerbatim;
     return this.updateConfig({ elevenlabs: next });
-  }
-
-  async setSpeakerMode(mode: SpeakerMode): Promise<OpenScribeConfig> {
-    if (!isSpeakerMode(mode) || mode === this.config.elevenlabs.speakerMode) {
-      return this.getConfig();
-    }
-    return this.updateDictationOptions({ speakerMode: mode });
   }
 
   async listDevices(): Promise<AudioDevice[]> {
@@ -383,34 +368,30 @@ export class OpenScribeController {
     let didReconnectInSession = false;
     let streamFlushedSegments = 0;
 
-    const enqueueFlush = (segment: string) => {
-      if (namedDiarize) {
-        if (!segment.trim()) return;
-        const out =
-          didReconnectInSession && streamFlushedSegments === 0 && !segment.startsWith("\n")
-            ? `\n${segment}`
-            : segment;
-        session.flushedSegments++;
-        streamFlushedSegments++;
-        this.interimText = "";
-        this.lastCommitted = { seq: ++this.committedSeq, text: segment.trim() };
-        session.typingQueue = session.typingQueue.then(() => this.injectText(out));
-        this.emitSnapshot();
-        return;
+    const markReconnect = () => {
+      if (namedDiarize && this.lastTranscript) {
+        priorTranscriptText = this.lastTranscript;
+        didReconnectInSession = true;
       }
+    };
 
+    const enqueueFlush = (segment: string) => {
       const cleaned = segment.trim();
       if (!cleaned) return;
-      const out =
-        session.flushedSegments > 0 && needsLeadingSpace(this.lastTranscript, cleaned)
+      const out = namedDiarize
+        ? didReconnectInSession && streamFlushedSegments === 0 && !segment.startsWith("\n")
+          ? `\n${segment}`
+          : segment
+        : session.flushedSegments > 0 && needsLeadingSpace(this.lastTranscript, cleaned)
           ? ` ${cleaned}`
           : cleaned;
       session.flushedSegments++;
       streamFlushedSegments++;
       this.interimText = "";
       this.lastCommitted = { seq: ++this.committedSeq, text: cleaned };
-      this.lastTranscript =
-        session.flushedSegments === 1 ? cleaned : `${this.lastTranscript}${out}`;
+      if (!namedDiarize) {
+        this.lastTranscript = session.flushedSegments === 1 ? cleaned : `${this.lastTranscript}${out}`;
+      }
       session.typingQueue = session.typingQueue.then(() => this.injectText(out));
       this.emitSnapshot();
     };
@@ -472,10 +453,7 @@ export class OpenScribeController {
 
             if (session.mode === "handsfree" && !session.committing && !abortController.signal.aborted) {
               reconnectAttempts = 0;
-              if (namedDiarize && this.lastTranscript) {
-                priorTranscriptText = this.lastTranscript;
-                didReconnectInSession = true;
-              }
+              markReconnect();
               this.log("info", "Hands-Free stream refreshed; continuing to listen until Escape.");
               continue;
             }
@@ -490,10 +468,7 @@ export class OpenScribeController {
               reconnectAttempts < 5
             ) {
               reconnectAttempts++;
-              if (namedDiarize && this.lastTranscript) {
-                priorTranscriptText = this.lastTranscript;
-                didReconnectInSession = true;
-              }
+              markReconnect();
               this.log("warn", `Hands-Free stream interrupted (${errMsg}); reconnecting (${reconnectAttempts}/5)...`);
               await Bun.sleep(250 * reconnectAttempts);
               continue;
