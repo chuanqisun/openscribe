@@ -1,3 +1,7 @@
+## v1.4.0
+
+- Added: add trailing space in push-to-talk by default
+
 ## v1.3.0
 
 - Changed: super+v to start any mode, hold v to push to talk
