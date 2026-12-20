@@ -106,14 +106,13 @@ export class OsdController {
   _updateHud(snap) {
     const active =
       snap.state === "ptt_recording" ||
-      snap.state === "double_tap_wait" ||
       snap.state === "handsfree_recording" ||
       snap.state === "committing";
     if (!active) { this._hideHud(); return; }
 
     const modeClass =
       snap.state === "committing" ? "committing"
-      : snap.state === "handsfree_recording" || snap.mode === "handsfree" ? "handsfree"
+      : snap.state === "handsfree_recording" ? "handsfree"
       : "ptt";
     const text = (snap.interimText || "").trim();
 

@@ -74,13 +74,12 @@ OPENSCRIBE_VERSION="v1.0.0 ($(git rev-parse --short HEAD))" ./scripts/build-rele
 The Mini UI invokes these same scripts directly; you can also run them from a terminal during development:
 
 ```bash
-# Reversible udev uaccess rule (/etc/udev/rules.d/70-openscribe.rules, no systemd, no relogin)
+# Reversible udev uaccess rule (/etc/udev/rules.d/70-openscribe.rules, no systemd)
 ./scripts/install-input-access.sh
 ./scripts/uninstall-input-access.sh
 
-# GNOME Shell 48–50 floating OSD extension symlink (~/.local/share/gnome-shell/extensions)
-./scripts/install-gnome-osd.sh
-./scripts/uninstall-gnome-osd.sh
+# Register desktop entry, icon, openscribe-ctl shim, and GNOME OSD (zero sudo)
+bun src/daemon.ts install
 
 # Inspect accessible vs permission-denied keyboards without grabbing
 ./dist/openscribe-inputd --dry-probe
@@ -91,17 +90,17 @@ The Mini UI invokes these same scripts directly; you can also run them from a te
 You can test both the single-binary release path and `--from-source` safely in an isolated temporary `HOME` without touching your real `~/.local` or `~/.config`:
 
 ```bash
-# Test --from-source install & uninstall
+# Test --from-source install & uninstall (unset DBUS_SESSION_BUS_ADDRESS to avoid touching live GNOME gsettings)
 TMP_HOME="$(mktemp -d)"
-HOME="$TMP_HOME" OPENSCRIBE_REPO="$PWD" ./scripts/install.sh --from-source --autostart
-HOME="$TMP_HOME" ./scripts/uninstall.sh --purge
+env -u DBUS_SESSION_BUS_ADDRESS HOME="$TMP_HOME" OPENSCRIBE_REPO="$PWD" ./scripts/install.sh --from-source --autostart
+env -u DBUS_SESSION_BUS_ADDRESS HOME="$TMP_HOME" ./scripts/uninstall.sh --purge
 rm -rf "$TMP_HOME"
 
 # Test single-binary release install against a locally built tarball
 ./scripts/build-release.sh --tarball
 TMP_HOME="$(mktemp -d)"
-HOME="$TMP_HOME" OPENSCRIBE_BINARY_URL="file://$PWD/dist/openscribe-linux-x64.tar.gz" \
+env -u DBUS_SESSION_BUS_ADDRESS HOME="$TMP_HOME" OPENSCRIBE_BINARY_URL="file://$PWD/dist/openscribe-linux-x64.tar.gz" \
   ./scripts/install.sh --autostart
-HOME="$TMP_HOME" ./scripts/uninstall.sh --purge
+env -u DBUS_SESSION_BUS_ADDRESS HOME="$TMP_HOME" ./scripts/uninstall.sh --purge
 rm -rf "$TMP_HOME"
 ```

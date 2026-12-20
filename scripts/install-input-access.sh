@@ -25,9 +25,11 @@ KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess"
 SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"
 EOF
 
+[[ -e /dev/uinput ]] || "${RUN[@]}" modprobe uinput 2>/dev/null || true
+
 "${RUN[@]}" udevadm control --reload-rules
 "${RUN[@]}" udevadm trigger --action=change --subsystem-match=misc --sysname-match=uinput
 "${RUN[@]}" udevadm trigger --action=change --subsystem-match=input --sysname-match='event*'
 "${RUN[@]}" udevadm settle
 
-echo "Installed ${RULE_PATH} and applied uaccess ACLs immediately (no relogin needed)."
+echo "Installed ${RULE_PATH} and triggered uaccess ACL refresh."

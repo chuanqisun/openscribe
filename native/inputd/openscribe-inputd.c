@@ -65,11 +65,11 @@ static int g_trigger_key = KEY_V;
 static int g_stop_key = KEY_ESC;
 static bool g_grab_escape = false;
 
-/* Live virtual/physical modifier tracking */
-static bool g_phys_mod_primary = false;
-static bool g_phys_mod_secondary = false;
+/* Live modifier/trigger tracking (-1 = not held, >= 0 = owning keyboard fd) */
+static int g_mod_primary_fd = -1;
+static int g_mod_secondary_fd = -1;
+static int g_trigger_fd = -1;
 static bool g_virt_mod_suppressed = false;
-static bool g_trigger_swallowed = false;
 static bool g_stop_swallowed = false;
 
 /* O(1) US-QWERTY ASCII -> (evdev keycode, shift) table */
@@ -116,7 +116,7 @@ static bool is_mod_key(int code) {
 }
 
 static bool any_phys_mod_down(void) {
-    return g_phys_mod_primary || g_phys_mod_secondary;
+    return g_mod_primary_fd >= 0 || g_mod_secondary_fd >= 0;
 }
 
 static void uinput_key_event(uint16_t code, int32_t value) {
@@ -358,10 +358,26 @@ static void send_hello_json(void) {
 
 static void remove_keyboard_at(int idx) {
     if (idx < 0 || idx >= g_kbd_count) return;
+    int fd = g_kbds[idx].fd;
     fprintf(stderr, "[inputd] Detached keyboard: %s (%s)\n", g_kbds[idx].path, g_kbds[idx].name);
-    ioctl(g_kbds[idx].fd, EVIOCGRAB, 0);
-    close(g_kbds[idx].fd);
+    ioctl(fd, EVIOCGRAB, 0);
+    close(fd);
     g_kbds[idx] = g_kbds[--g_kbd_count];
+    if (fd == g_mod_primary_fd) g_mod_primary_fd = -1;
+    if (fd == g_mod_secondary_fd) g_mod_secondary_fd = -1;
+    if (!any_phys_mod_down()) g_virt_mod_suppressed = false;
+    if (g_trigger_fd >= 0 && (fd == g_trigger_fd || g_kbd_count == 0)) {
+        g_trigger_fd = -1;
+        send_client_json("{\"type\":\"trigger_up\"}\n");
+    }
+}
+
+static void rescan_keyboards(void) {
+    for (int i = g_kbd_count - 1; i >= 0; i--) {
+        if (access(g_kbds[i].path, R_OK) != 0) remove_keyboard_at(i);
+    }
+    scan_keyboards(false);
+    send_hello_json();
 }
 
 /* Suppress GNOME Activities Overview + release virtual Super modifier cleanly */
@@ -370,12 +386,12 @@ static void suppress_virtual_modifier(void) {
     /* KEY_F24 is verified inert in xkeyboard-config (unlike F20..F23) */
     uinput_key_event(KEY_F24, 1);
     uinput_key_event(KEY_F24, 0);
-    if (g_phys_mod_primary) uinput_key_event((uint16_t)g_mod_primary, 0);
-    if (g_phys_mod_secondary && g_mod_secondary > 0) uinput_key_event((uint16_t)g_mod_secondary, 0);
+    if (g_mod_primary_fd >= 0) uinput_key_event((uint16_t)g_mod_primary, 0);
+    if (g_mod_secondary_fd >= 0 && g_mod_secondary > 0) uinput_key_event((uint16_t)g_mod_secondary, 0);
     g_virt_mod_suppressed = true;
 }
 
-static void process_input_event(const struct input_event *ev) {
+static void process_input_event(int src_fd, const struct input_event *ev) {
     /* uinput only exposes EV_KEY + EV_SYN; every EV_KEY path emits its own SYN_REPORT. */
     if (ev->type != EV_KEY) return;
 
@@ -385,19 +401,17 @@ static void process_input_event(const struct input_event *ev) {
     /* 1. Track configured modifier key (e.g. Super) */
     if (is_mod_key(code)) {
         if (val == 1) {
-            if (code == g_mod_primary) g_phys_mod_primary = true;
-            else g_phys_mod_secondary = true;
+            if (code == g_mod_primary) g_mod_primary_fd = src_fd;
+            else g_mod_secondary_fd = src_fd;
             if (!g_virt_mod_suppressed) uinput_key_event((uint16_t)code, 1);
             return;
         }
         if (val == 0) {
-            if (code == g_mod_primary) g_phys_mod_primary = false;
-            else g_phys_mod_secondary = false;
+            if (code == g_mod_primary) g_mod_primary_fd = -1;
+            else g_mod_secondary_fd = -1;
 
-            if (g_trigger_swallowed && !any_phys_mod_down()) {
-                g_trigger_swallowed = false;
-                send_client_json("{\"type\":\"trigger_up\"}\n");
-            }
+            /* Keep g_trigger_fd active until the trigger key itself is released
+             * so holding V after releasing Super stays in push-to-talk without leaking V. */
             if (g_virt_mod_suppressed) {
                 if (!any_phys_mod_down()) g_virt_mod_suppressed = false;
                 return;
@@ -413,13 +427,13 @@ static void process_input_event(const struct input_event *ev) {
     if (code == g_trigger_key) {
         if (val == 1 && any_phys_mod_down()) {
             suppress_virtual_modifier();
-            g_trigger_swallowed = true;
+            g_trigger_fd = src_fd;
             send_client_json("{\"type\":\"trigger_down\"}\n");
             return;
         }
-        if (val == 2 && g_trigger_swallowed) return;
-        if (val == 0 && g_trigger_swallowed) {
-            g_trigger_swallowed = false;
+        if (val == 2 && g_trigger_fd >= 0) return;
+        if (val == 0 && g_trigger_fd >= 0) {
+            g_trigger_fd = -1;
             send_client_json("{\"type\":\"trigger_up\"}\n");
             return;
         }
@@ -594,15 +608,28 @@ static void handle_client_command(const char *line) {
     } else if (strcmp(cmd_type, "set_binding") == 0) {
         int mod = 0, key = 0, stop = 0;
         if (json_get_int(line, "modifier", &mod) && mod > 0) {
+            if (mod != g_mod_primary) {
+                g_mod_primary_fd = g_mod_secondary_fd = -1;
+                g_virt_mod_suppressed = false;
+            }
             g_mod_primary = mod;
-            if (mod == KEY_LEFTMETA) g_mod_secondary = KEY_RIGHTMETA;
-            else if (mod == KEY_LEFTCTRL) g_mod_secondary = KEY_RIGHTCTRL;
-            else if (mod == KEY_LEFTALT) g_mod_secondary = KEY_RIGHTALT;
-            else if (mod == KEY_LEFTSHIFT) g_mod_secondary = KEY_RIGHTSHIFT;
-            else g_mod_secondary = 0;
+            g_mod_secondary =
+                mod == KEY_LEFTMETA ? KEY_RIGHTMETA :
+                mod == KEY_LEFTCTRL ? KEY_RIGHTCTRL :
+                mod == KEY_LEFTALT ? KEY_RIGHTALT :
+                mod == KEY_LEFTSHIFT ? KEY_RIGHTSHIFT : 0;
         }
-        if (json_get_int(line, "key", &key) && key > 0) g_trigger_key = key;
-        if (json_get_int(line, "stop_key", &stop) && stop > 0) g_stop_key = stop;
+        if (json_get_int(line, "key", &key) && key > 0) {
+            if (key != g_trigger_key && g_trigger_fd >= 0) {
+                g_trigger_fd = -1;
+                send_client_json("{\"type\":\"trigger_up\"}\n");
+            }
+            g_trigger_key = key;
+        }
+        if (json_get_int(line, "stop_key", &stop) && stop > 0) {
+            if (stop != g_stop_key) g_stop_swallowed = false;
+            g_stop_key = stop;
+        }
         fprintf(stderr, "[inputd] Updated binding: mod=%d/%d key=%d stop=%d\n",
                 g_mod_primary, g_mod_secondary, g_trigger_key, g_stop_key);
     } else if (strcmp(cmd_type, "type_text") == 0) {
@@ -616,11 +643,7 @@ static void handle_client_command(const char *line) {
             send_client_json("{\"type\":\"typed_ok\"}\n");
         }
     } else if (strcmp(cmd_type, "rescan") == 0) {
-        for (int i = g_kbd_count - 1; i >= 0; i--) {
-            if (access(g_kbds[i].path, R_OK) != 0) remove_keyboard_at(i);
-        }
-        scan_keyboards(false);
-        send_hello_json();
+        rescan_keyboards();
     } else if (strcmp(cmd_type, "ping") == 0) {
         send_client_json("{\"type\":\"pong\"}\n");
     }
@@ -789,8 +812,7 @@ int main(int argc, char **argv) {
             }
             if (event_changed) {
                 usleep(20000);
-                scan_keyboards(false);
-                send_hello_json();
+                rescan_keyboards();
             }
         }
 
@@ -802,10 +824,11 @@ int main(int argc, char **argv) {
             }
             if (!(rev & POLLIN)) continue;
             struct input_event ev;
+            int kfd = g_kbds[i].fd;
             while (true) {
-                ssize_t n = read(g_kbds[i].fd, &ev, sizeof(ev));
+                ssize_t n = read(kfd, &ev, sizeof(ev));
                 if (n == (ssize_t)sizeof(ev)) {
-                    process_input_event(&ev);
+                    process_input_event(kfd, &ev);
                 } else {
                     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) remove_keyboard_at(i);
                     break;

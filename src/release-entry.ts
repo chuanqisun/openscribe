@@ -23,8 +23,6 @@ import iconPaused from "../assets/icons/openscribe-paused.svg" with { type: "fil
 import iconError from "../assets/icons/openscribe-error.svg" with { type: "file" };
 import scriptInstallInput from "../scripts/install-input-access.sh" with { type: "file" };
 import scriptUninstallInput from "../scripts/uninstall-input-access.sh" with { type: "file" };
-import scriptInstallOsd from "../scripts/install-gnome-osd.sh" with { type: "file" };
-import scriptUninstallOsd from "../scripts/uninstall-gnome-osd.sh" with { type: "file" };
 
 import { registerEmbeddedAssets } from "./core/runtime.ts";
 import { runDaemonCli } from "./daemon.ts";
@@ -47,8 +45,6 @@ registerEmbeddedAssets([
   { relPath: "assets/icons/openscribe-error.svg", embeddedPath: iconError },
   { relPath: "scripts/install-input-access.sh", embeddedPath: scriptInstallInput, executable: true },
   { relPath: "scripts/uninstall-input-access.sh", embeddedPath: scriptUninstallInput, executable: true },
-  { relPath: "scripts/install-gnome-osd.sh", embeddedPath: scriptInstallOsd, executable: true },
-  { relPath: "scripts/uninstall-gnome-osd.sh", embeddedPath: scriptUninstallOsd, executable: true },
 ]);
 
 void runDaemonCli();

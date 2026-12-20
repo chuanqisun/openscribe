@@ -2,13 +2,23 @@ import { $ } from "bun";
 import { describe, expect, test } from "bun:test";
 import { startApiServer, tryHandoffToRunningDaemon } from "../src/api/server.ts";
 import type { AudioBackend } from "../src/audio/backend.ts";
-import { DEFAULT_CONFIG } from "../src/core/config.ts";
+import {
+  DEFAULT_CONFIG,
+  mergeConfig,
+  normalizeHoldThresholdMs,
+} from "../src/core/config.ts";
 import { OpenScribeController } from "../src/core/controller.ts";
 import { joinPath } from "../src/core/paths.ts";
 import { installDesktopIntegration } from "../src/core/runtime.ts";
 import { SecretStore } from "../src/core/secrets.ts";
-import { SetupManager, formatGitDescribe } from "../src/core/setup.ts";
+import {
+  SetupManager,
+  formatGitDescribe,
+  formatGsettingsStringList,
+  parseGsettingsStringList,
+} from "../src/core/setup.ts";
 import type { InputBackend } from "../src/input/backend.ts";
+import { InputdClient } from "../src/input/inputd-client.ts";
 import type { SttProvider } from "../src/stt/provider.ts";
 
 describe("OpenScribeController live segment flushing", () => {
@@ -68,6 +78,7 @@ describe("OpenScribeController live segment flushing", () => {
     const secretStore = new SecretStore({ env: { ELEVENLABS_API_KEY: "test_key" } });
     const config = structuredClone(DEFAULT_CONFIG);
     config.audio.trailingTailMs = 0;
+    config.hotkey.holdThresholdMs = 100;
 
     const controller = new OpenScribeController({
       config,
@@ -79,9 +90,10 @@ describe("OpenScribeController live segment flushing", () => {
 
     await controller.init();
     controller.dispatch({ type: "trigger_down", ts: 1000 });
+    expect(controller.getSnapshot().state).toBe("handsfree_recording");
 
-    await Bun.sleep(45);
-    // Still actively recording PTT, yet both finished sentences already flushed cleanly!
+    // Hold past holdThresholdMs (100ms) -> automatically transitions to Push-to-Talk
+    await Bun.sleep(130);
     expect(controller.getSnapshot().state).toBe("ptt_recording");
     expect(typedCalls).toEqual(["First sentence.", " Second sentence."]);
 
@@ -94,6 +106,79 @@ describe("OpenScribeController live segment flushing", () => {
     expect(controller.getSnapshot().state).toBe("idle");
     expect(controller.getSnapshot().lastTranscript).toBe("First sentence. Second sentence.");
     controller.shutdown();
+  });
+
+  test("quick Super+V tap stays in Hands-Free past holdThresholdMs until stopped, and holdThresholdMs updates skip inputd rebind", async () => {
+    const tmpCfg = `/tmp/openscribe-tap-${Date.now()}`;
+    const prevXdg = Bun.env.XDG_CONFIG_HOME;
+    Bun.env.XDG_CONFIG_HOME = tmpCfg;
+    let bindingUpdates = 0;
+
+    const mockAudio: AudioBackend = {
+      name: "pipewire",
+      async isAvailable() { return true; },
+      async listDevices() { return []; },
+      startCapture(opts) {
+        const timer = setInterval(() => opts.onChunk(new Uint8Array(640), 0.2), 15);
+        return { async stop() { clearInterval(timer); }, abort() { clearInterval(timer); } };
+      },
+    };
+    const mockStt: SttProvider = {
+      id: "mock-tap",
+      async transcribeStream(opts) {
+        const reader = opts.audioStream.getReader();
+        try { while (!(await reader.read()).done) {} } finally { reader.releaseLock(); }
+        return { text: "Hands free tap", segments: ["Hands free tap"], connectMs: 5, flushToCommitMs: 5, bytesTransmitted: 640, chunksSent: 1 };
+      },
+    };
+    const mockInput: InputBackend = {
+      getStatus: () => ({ connected: true, grabbedNames: ["Test Kbd"], deniedNames: [] }),
+      start() {}, stop() {}, setGrabEscape() {}, rescan() {},
+      updateBinding() { bindingUpdates++; },
+      async typeText() { return { injected: true, method: "uinput" }; },
+    };
+
+    const config = structuredClone(DEFAULT_CONFIG);
+    config.audio.trailingTailMs = 0;
+    config.hotkey.holdThresholdMs = 100;
+
+    const controller = new OpenScribeController({
+      config,
+      audioBackend: mockAudio,
+      sttProvider: mockStt,
+      secretStore: new SecretStore({ env: { ELEVENLABS_API_KEY: "test_key" } }),
+      inputBackend: mockInput,
+    });
+
+    try {
+      await controller.init();
+      // Updating holdThresholdMs alone does not spam inputd with set_binding
+      await controller.updateConfig({ hotkey: { ...controller.getConfig().hotkey, holdThresholdMs: 100 } });
+      await controller.updateConfig({ hotkey: { ...controller.getConfig().hotkey, holdThresholdMs: 200 } });
+      expect(bindingUpdates).toBe(0);
+      await controller.updateConfig({ hotkey: { ...controller.getConfig().hotkey, holdThresholdMs: 100 } });
+
+      // Tap (down + up within 40ms < 100ms threshold)
+      controller.dispatch({ type: "trigger_down", ts: 1000 });
+      await Bun.sleep(40);
+      controller.dispatch({ type: "trigger_up", ts: 1040 });
+
+      // Wait well past 100ms holdThresholdMs -> must STILL be handsfree_recording!
+      await Bun.sleep(120);
+      expect(controller.getSnapshot().state).toBe("handsfree_recording");
+
+      // Second Super+V tap commits and finishes cleanly
+      controller.dispatch({ type: "trigger_down", ts: 1200 });
+      controller.dispatch({ type: "trigger_up", ts: 1260 });
+      await Bun.sleep(40);
+      expect(controller.getSnapshot().state).toBe("idle");
+      expect(controller.getSnapshot().lastTranscript).toBe("Hands free tap");
+    } finally {
+      controller.shutdown();
+      if (prevXdg === undefined) delete Bun.env.XDG_CONFIG_HOME;
+      else Bun.env.XDG_CONFIG_HOME = prevXdg;
+      await $`rm -rf ${tmpCfg}`.nothrow().quiet();
+    }
   });
 
   test("hands-free keeps listening across multiple turn/VAD flushes and WS drops until Escape", async () => {
@@ -160,7 +245,7 @@ describe("OpenScribeController live segment flushing", () => {
     const secretStore = new SecretStore({ env: { ELEVENLABS_API_KEY: "test_key" } });
     const config = structuredClone(DEFAULT_CONFIG);
     config.audio.trailingTailMs = 0;
-    config.elevenlabs.handsFreeCommitStrategy = "turn_prediction";
+    config.elevenlabs.commitStrategy = "turn_prediction";
 
     const controller = new OpenScribeController({
       config,
@@ -241,9 +326,9 @@ describe("OpenScribeController live segment flushing", () => {
     });
     await controller.init();
     controller.setUiWindowFocused(true);
-    controller.dispatch({ type: "trigger_down", ts: 1000 });
+    controller.dispatch({ type: "ptt_start", ts: 1000 });
     await Bun.sleep(40);
-    controller.dispatch({ type: "trigger_up", ts: 2000 });
+    controller.dispatch({ type: "ptt_end", ts: 2000 });
     await Bun.sleep(40);
 
     expect(typedCalls).toEqual([]);
@@ -334,9 +419,9 @@ describe("OpenScribeController live segment flushing", () => {
         if ((JSON.parse(String(ev.data)) as { type?: string }).type === "rms") uiRmsFrames++;
       };
 
-      controller.dispatch({ type: "trigger_down", ts: 1000 });
+      controller.dispatch({ type: "ptt_start", ts: 1000 });
       await Bun.sleep(160);
-      controller.dispatch({ type: "trigger_up", ts: 2000 });
+      controller.dispatch({ type: "ptt_end", ts: 2000 });
       await Bun.sleep(60);
       uiWs2.close();
 
@@ -438,20 +523,50 @@ describe("OpenScribeController live segment flushing", () => {
       const status = await mgr.getStatus({ connected: false, grabbedNames: [], deniedNames: [] });
       expect(status.app.version).toMatch(/^(.+ \([0-9a-f]{7,}\)|[0-9a-f]{7,})$/);
       expect(status.app.repoUrl).toBe("https://github.com/chuanqisun/openscribe");
+      expect(status.inputAccess.needsRelogin).toBe(status.inputAccess.installed);
       expect(formatGitDescribe("v1.0.0-0-g70c975b")).toBe("v1.0.0 (70c975b)");
       expect(formatGitDescribe("v1.0.0-3-g70c975b")).toBe("v1.0.0+3 (70c975b)");
       expect(formatGitDescribe("70c975b")).toBe("70c975b");
+      expect(parseGsettingsStringList("@as []")).toEqual([]);
+      expect(parseGsettingsStringList("['a@b', 'c@d']")).toEqual(["a@b", "c@d"]);
+      expect(formatGsettingsStringList([])).toBe("@as []");
+      expect(formatGsettingsStringList(["a@b", "c@d"])).toBe("['a@b', 'c@d']");
 
-      // installDesktopIntegration heals any broken GNOME OSD symlink across binary <-> source migrations
+      // installDesktopIntegration installs GNOME OSD automatically (zero sudo) and heals stale symlinks
       const osdLink = joinPath(tmpHome, ".local", "share", "gnome-shell", "extensions", "openscribe-osd@openscribe.dev");
-      await $`mkdir -p ${joinPath(tmpHome, ".local", "share", "gnome-shell", "extensions")} && ln -sfn /nonexistent/old/shell/gnome-osd ${osdLink}`.quiet();
-      await installDesktopIntegration({ homeDir: tmpHome, configHome: joinPath(tmpHome, ".config"), autostart: true });
-      const healed = (await $`readlink -f ${osdLink}`.text()).trim();
-      expect(healed.endsWith("/shell/gnome-osd")).toBe(true);
+      await installDesktopIntegration({
+        homeDir: tmpHome,
+        configHome: joinPath(tmpHome, ".config"),
+        autostart: true,
+        installGnomeOsd: true,
+      });
+      const installedOsd = (await $`readlink -f ${osdLink}`.text()).trim();
+      expect(installedOsd.endsWith("/shell/gnome-osd")).toBe(true);
       expect(await Bun.file(joinPath(tmpHome, ".local", "bin", "openscribe-ctl")).exists()).toBe(true);
       expect(await Bun.file(joinPath(tmpHome, ".local", "share", "icons", "hicolor", "scalable", "apps", "openscribe.svg")).exists()).toBe(true);
       expect(await Bun.file(joinPath(tmpHome, ".local", "share", "applications", "openscribe.desktop")).exists()).toBe(true);
       expect(await mgr.isAutostartEnabled()).toBe(true);
+
+      // UI uninstall & reinstall of GNOME OSD still works cleanly (even replacing an existing real directory)
+      await mgr.uninstallGnomeOsd();
+      expect((await $`test -e ${osdLink} || test -L ${osdLink}`.nothrow().quiet()).exitCode).not.toBe(0);
+      await $`mkdir -p ${osdLink}`.quiet();
+      await mgr.installGnomeOsd();
+      expect((await $`readlink -f ${osdLink}`.text()).trim().endsWith("/shell/gnome-osd")).toBe(true);
+
+      // Legacy config migration + hold threshold clamping/snapping
+      expect(normalizeHoldThresholdMs(50)).toBe(100);
+      expect(normalizeHoldThresholdMs(540)).toBe(500);
+      expect(normalizeHoldThresholdMs(560)).toBe(600);
+      expect(normalizeHoldThresholdMs(9999)).toBe(2000);
+      const migrated = mergeConfig(DEFAULT_CONFIG, {
+        hotkey: { modifier: "super", key: "v", stopKey: "escape", holdThresholdMs: 250, doubleTapWindowMs: 350, minTapCommitMs: 180 } as unknown as typeof DEFAULT_CONFIG.hotkey,
+        elevenlabs: { handsFreeCommitStrategy: "vad" } as unknown as typeof DEFAULT_CONFIG.elevenlabs,
+      });
+      expect(migrated.hotkey.holdThresholdMs).toBe(500);
+      expect("doubleTapWindowMs" in migrated.hotkey).toBe(false);
+      expect(migrated.elevenlabs.commitStrategy).toBe("vad");
+      expect("handsFreeCommitStrategy" in migrated.elevenlabs).toBe(false);
     } finally {
       await $`rm -rf ${tmpHome}`.nothrow().quiet();
     }
@@ -540,7 +655,8 @@ describe("OpenScribeController live segment flushing", () => {
 
     try {
       await controller.init();
-      expect(controller.getSnapshot().speakerMode).toBe("everyone");
+      expect(controller.getSnapshot().speakerMode).toBe("only_me");
+      expect(controller.getSnapshot().noVerbatim).toBe(true);
 
       await controller.updateDictationOptions({ speakerMode: "everyone_with_names" });
       expect(controller.getSnapshot().speakerMode).toBe("everyone_with_names");
@@ -657,18 +773,18 @@ describe("OpenScribeController live segment flushing", () => {
       expect(osdMsgs[0]?.type).toBe("state");
       expect("lastTranscript" in (osdMsgs[0]?.data ?? {})).toBe(false);
 
-      // Run 1 (Everyone mode): partials & commits omit lastTranscript
+      // Run 1 (Only me / non-named mode): partials & commits omit lastTranscript
       const beforeRun1 = uiMsgs.length;
-      controller.dispatch({ type: "trigger_down", ts: 1000 });
+      controller.dispatch({ type: "ptt_start", ts: 1000 });
       await Bun.sleep(70);
-      controller.dispatch({ type: "trigger_up", ts: 1600 });
+      controller.dispatch({ type: "ptt_end", ts: 1600 });
       await Bun.sleep(40);
 
       const everyoneStates = uiMsgs.slice(beforeRun1).filter((m) => m.type === "state");
       expect(everyoneStates.some((m) => m.data?.interimText === "hello world")).toBe(true);
       expect(everyoneStates.every((m) => !("lastTranscript" in (m.data ?? {})))).toBe(true);
 
-      // Switching Everyone -> Everyone + Names syncs existing lastTranscript once
+      // Switching Only me -> Everyone + Names syncs existing lastTranscript once
       const beforeSwitch = uiMsgs.length;
       await controller.updateDictationOptions({ speakerMode: "everyone_with_names" });
       await Bun.sleep(30);
@@ -677,9 +793,9 @@ describe("OpenScribeController live segment flushing", () => {
 
       // Run 2 (Everyone + Names): interim partials still omit lastTranscript, commits/renames include it
       const beforeNamed = uiMsgs.length;
-      controller.dispatch({ type: "trigger_down", ts: 2000 });
+      controller.dispatch({ type: "ptt_start", ts: 2000 });
       await Bun.sleep(90);
-      controller.dispatch({ type: "trigger_up", ts: 2600 });
+      controller.dispatch({ type: "ptt_end", ts: 2600 });
       await Bun.sleep(40);
 
       const namedStates = uiMsgs.slice(beforeNamed).filter((m) => m.type === "state");
@@ -707,6 +823,102 @@ describe("OpenScribeController live segment flushing", () => {
       if (prevXdg === undefined) delete Bun.env.XDG_CONFIG_HOME;
       else Bun.env.XDG_CONFIG_HOME = prevXdg;
       await $`rm -rf ${tmpCfg}`.nothrow().quiet();
+    }
+  });
+
+  test("InputdClient rescan awaits fresh hello and reconnect re-syncs grab_escape; audio errors reset state machine", async () => {
+    const sockPath = `/tmp/openscribe-inputd-test-${Date.now()}.sock`;
+    const receivedCmds: Array<Record<string, unknown>> = [];
+    let dropClient = () => {};
+    let rescanCount = 0;
+
+    const server = Bun.listen({
+      unix: sockPath,
+      socket: {
+        open(s) {
+          dropClient = () => s.end();
+          s.write(JSON.stringify({ type: "hello", grabbed_names: ["Kbd 1"], denied_names: ["Locked Kbd"] }) + "\n");
+        },
+        data(s, data) {
+          for (const line of new TextDecoder().decode(data).split("\n")) {
+            if (!line.trim()) continue;
+            const msg = JSON.parse(line) as Record<string, unknown>;
+            receivedCmds.push(msg);
+            if (msg.type === "rescan") {
+              rescanCount++;
+              setTimeout(() => {
+                s.write(JSON.stringify({ type: "hello", grabbed_names: ["Kbd 1", "Kbd 2"], denied_names: [] }) + "\n");
+              }, 20);
+            }
+          }
+        },
+      },
+    });
+
+    const client = new InputdClient(DEFAULT_CONFIG.hotkey, { socketPath: sockPath });
+    let grabEscapeState = false;
+    let emitAudioErr!: (err: Error) => void;
+
+    const controller = new OpenScribeController({
+      config: { ...DEFAULT_CONFIG, audio: { ...DEFAULT_CONFIG.audio, trailingTailMs: 0 } },
+      audioBackend: {
+        name: "pipewire",
+        async isAvailable() { return true; },
+        async listDevices() { return []; },
+        startCapture(opts) {
+          emitAudioErr = (e) => opts.onError?.(e);
+          return { async stop() {}, abort() {} };
+        },
+      },
+      sttProvider: {
+        id: "mock-err",
+        async transcribeStream(opts) {
+          await new Promise<void>((_, reject) => opts.signal?.addEventListener("abort", () => reject(new Error("aborted"))));
+          return { text: "", segments: [], connectMs: 0, flushToCommitMs: 0, bytesTransmitted: 0, chunksSent: 0 };
+        },
+      },
+      secretStore: new SecretStore({ env: { ELEVENLABS_API_KEY: "test_key" } }),
+      inputBackend: {
+        getStatus: () => ({ connected: true, grabbedNames: ["Kbd"], deniedNames: [] }),
+        start() {}, stop() {}, updateBinding() {}, rescan() {},
+        setGrabEscape(enabled) { grabEscapeState = enabled; },
+        async typeText() { return { injected: true, method: "uinput" }; },
+      },
+    });
+
+    try {
+      client.start(() => {});
+      await Bun.sleep(40);
+      expect(client.getStatus()).toEqual({ connected: true, grabbedNames: ["Kbd 1"], deniedNames: ["Locked Kbd"] });
+
+      // Connected rescan waits for the post-rescan hello instead of resolving with stale status
+      await client.rescan();
+      expect(rescanCount).toBe(1);
+      expect(client.getStatus()).toEqual({ connected: true, grabbedNames: ["Kbd 1", "Kbd 2"], deniedNames: [] });
+
+      // Reconnecting while grabEscape=true re-sends set_grab_escape: true
+      client.setGrabEscape(true);
+      await Bun.sleep(20);
+      receivedCmds.length = 0;
+      dropClient();
+      await Bun.sleep(20);
+      await client.rescan();
+      await Bun.sleep(15);
+      expect(receivedCmds.some((c) => c.type === "set_grab_escape" && c.enabled === true)).toBe(true);
+
+      // Audio capture error cleanly exits recording state and releases Escape grab
+      await controller.init();
+      controller.dispatch({ type: "trigger_down" });
+      expect(controller.getSnapshot().state).toBe("handsfree_recording");
+      expect(grabEscapeState).toBe(true);
+      emitAudioErr(new Error("mic unplugged"));
+      expect(controller.getSnapshot().state).toBe("idle");
+      expect(grabEscapeState).toBe(false);
+    } finally {
+      client.stop();
+      controller.shutdown();
+      server.stop(true);
+      await Bun.file(sockPath).delete().catch(() => {});
     }
   });
 });

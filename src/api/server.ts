@@ -25,8 +25,10 @@ const omitTranscript = (snap: StateSnapshot): StateBroadcast => {
 };
 
 const DISPATCH_ACTIONS: Record<string, HotkeyInputEvent["type"]> = {
-  "ptt-start": "trigger_down",
-  "ptt-end": "trigger_up",
+  "ptt-start": "ptt_start",
+  "ptt-end": "ptt_end",
+  "trigger-down": "trigger_down",
+  "trigger-up": "trigger_up",
   "handsfree-start": "handsfree_start",
   "handsfree-stop": "handsfree_stop",
   "handsfree-toggle": "handsfree_toggle",
@@ -90,6 +92,7 @@ export async function startApiServer(options: {
   controller: OpenScribeController;
   port: number;
   writeRuntimeFile?: boolean;
+  onEnsureInputd?: () => Promise<void>;
   onOpenUi?: (activationToken?: string) => void;
   onQuit?: () => void;
 }): Promise<ApiServerHandle> {
@@ -161,7 +164,11 @@ export async function startApiServer(options: {
   const json = (data: unknown, status = 200) => Response.json(data, { status });
 
   const setupHandlers: Record<string, () => Promise<{ message: string }>> = {
-    "input-access/install": () => setupManager.installInputAccess(() => controller.rescanInput()),
+    "input-access/install": () =>
+      setupManager.installInputAccess(
+        () => (options.onEnsureInputd ? options.onEnsureInputd() : controller.rescanInput()),
+        () => controller.getSnapshot().inputd,
+      ),
     "input-access/uninstall": () => setupManager.uninstallInputAccess(() => controller.rescanInput()),
     "gnome-osd/install": () => setupManager.installGnomeOsd(),
     "gnome-osd/uninstall": () => setupManager.uninstallGnomeOsd(),

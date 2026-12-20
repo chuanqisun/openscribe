@@ -21,16 +21,10 @@
         </div>
       </header>
 
-      <section class="group live">
+      <section class="live">
         <div id="transcript-wrap" class="transcript-wrap">
           <div id="transcript-backdrop" class="transcript-backdrop" aria-hidden="true"></div>
-          <textarea
-            id="transcript-box"
-            class="transcript"
-            rows="1"
-            placeholder="Hold Super+V to dictate"
-            aria-label="Transcript"
-          ></textarea>
+          <textarea id="transcript-box" class="transcript" rows="1" placeholder="Press Super+V to dictate (hold for push-to-talk)" aria-label="Transcript"></textarea>
         </div>
         <div class="transcript-bar">
           <span id="latency-text" class="latency" aria-label="Finalization latency"></span>
@@ -41,15 +35,15 @@
         </div>
       </section>
 
-      <section class="group form" aria-label="Dictation settings">
+      <section class="form" aria-label="Dictation settings">
         <div class="section-title">Dictation</div>
 
         <div class="row">
           <span class="field-label">Speakers</span>
           <div id="speaker-mode" class="segmented" role="radiogroup" aria-label="Speaker mode">
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-mode="only_me">Only me</button>
-            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-mode="everyone">Everyone</button>
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-mode="everyone_with_names">Everyone + Names</button>
+            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-value="only_me">Only me</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="everyone">Everyone</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="everyone_with_names">Everyone + Names</button>
           </div>
         </div>
 
@@ -60,11 +54,7 @@
               <select id="lang-select" aria-label="Primary language" title="Primary language"></select>
               <select id="secondary-lang-select" aria-label="Secondary language" title="Optional secondary language"></select>
             </div>
-            <label
-              class="check check-compact"
-              for="multilang-check"
-              title="Follow mid-sentence language switches on Scribe v3 Live (multilang_mode)"
-            >
+            <label class="check" for="multilang-check" title="Follow mid-sentence language switches on Scribe v3 Live (multilang_mode)">
               <input id="multilang-check" type="checkbox" />
               <span>Mid-sentence switching</span>
             </label>
@@ -74,33 +64,28 @@
         <div class="row">
           <span class="field-label">Flush Mode</span>
           <div id="commit-mode" class="segmented" role="radiogroup" aria-label="Flush mode">
-            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-strategy="turn_prediction" title="Commit automatically when turn ends (live)">Turn Prediction</button>
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-strategy="vad" title="Commit automatically on silence (live)">VAD</button>
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-strategy="manual" title="Commit only when dictation stops">Manual</button>
+            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-value="turn_prediction" title="Commit automatically when turn ends (live)">Turn Prediction</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="vad" title="Commit automatically on silence (live)">VAD</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="manual" title="Commit only when dictation stops">Manual</button>
           </div>
         </div>
 
         <div class="row">
           <span class="field-label">Fillers</span>
-          <label class="check" for="noverbatim-check" title="Remove filler words and disfluencies (no_verbatim)">
-            <input id="noverbatim-check" type="checkbox" />
-            <span>Strip filler words</span>
-          </label>
+          <div id="fillers-mode" class="segmented" role="radiogroup" aria-label="Filler words">
+            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-value="strip" title="Remove filler words and disfluencies (no_verbatim)">Strip</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="verbatim" title="Keep all spoken filler words verbatim">Verbatim</button>
+          </div>
         </div>
       </section>
 
-      <section class="group form" aria-label="Setup">
+      <section class="form" aria-label="Setup">
         <div class="section-title">Setup</div>
 
         <div class="row">
           <label class="field-label" for="api-key-input">API Key</label>
           <div class="inline">
-            <input
-              id="api-key-input"
-              type="password"
-              placeholder="Enter ElevenLabs API key"
-              autocomplete="new-password"
-            />
+            <input id="api-key-input" type="password" placeholder="Enter ElevenLabs API key" autocomplete="new-password" />
             <button id="save-key-btn" class="btn btn-primary" type="button">Save</button>
             <button id="clear-key-btn" class="btn" type="button">Clear</button>
           </div>
@@ -134,6 +119,14 @@
         </div>
 
         <div class="row">
+          <label class="field-label" for="hold-threshold-slider">Hold delay</label>
+          <div class="slider-control">
+            <input id="hold-threshold-slider" type="range" min="100" max="2000" step="100" value="500" aria-label="Tap to hold threshold" title="Hold trigger key longer than this to switch from hands-free to push-to-talk" />
+            <span id="hold-threshold-value" class="slider-value">500 ms</span>
+          </div>
+        </div>
+
+        <div class="row">
           <span class="field-label">Keyboards</span>
           <div class="setup-control">
             <span id="input-setup-status" class="muted">Checking...</span>
@@ -160,7 +153,7 @@
         <p id="setup-msg" class="setup-msg" hidden></p>
       </section>
 
-      <details class="group advanced">
+      <details class="advanced">
         <summary>Advanced</summary>
         <div class="form advanced-body">
           <div class="row">
@@ -173,13 +166,7 @@
 
       <footer class="footer">
         <span id="app-version" class="version"></span>
-        <a
-          id="repo-link"
-          class="footer-link"
-          href="https://github.com/chuanqisun/openscribe"
-          target="_blank"
-          rel="noopener noreferrer"
-        >github.com/chuanqisun/openscribe ↗</a>
+        <a id="repo-link" class="footer-link" href="https://github.com/chuanqisun/openscribe" target="_blank" rel="noopener noreferrer">github.com/chuanqisun/openscribe ↗</a>
       </footer>
     </main>
     <script type="module" src="./app.ts"></script>

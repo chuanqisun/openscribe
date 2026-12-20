@@ -75,30 +75,33 @@ async function isUnixSocketReachable(sockPath: string): Promise<boolean> {
   }
 }
 
-async function maybeSpawnInputd(socketPath: string, disableInputd: boolean): Promise<void> {
-  if (disableInputd) return;
+async function maybeSpawnInputd(socketPath: string, disableInputd: boolean): Promise<boolean> {
+  if (disableInputd) return false;
   if (await isUnixSocketReachable(socketPath)) {
     console.log(`[openscribe] Using existing openscribe-inputd at ${socketPath}`);
-    return;
+    return true;
   }
 
-  const binPath = await ensureInputdBinary();
-  if (!binPath) {
-    console.warn("[openscribe] openscribe-inputd unavailable; global hotkeys disabled.");
-    return;
-  }
+  if (!inputdProc || inputdProc.exitCode !== null) {
+    const binPath = await ensureInputdBinary();
+    if (!binPath) {
+      console.warn("[openscribe] openscribe-inputd unavailable; global hotkeys disabled.");
+      return false;
+    }
 
-  inputdProc = Bun.spawn([binPath, "--socket", socketPath], {
-    stdout: "inherit",
-    stderr: "inherit",
-    onExit: () => { inputdProc = null; },
-  });
+    inputdProc = Bun.spawn([binPath, "--socket", socketPath], {
+      stdout: "inherit",
+      stderr: "inherit",
+      onExit: () => { inputdProc = null; },
+    });
+  }
 
   const deadline = performance.now() + 500;
   while (inputdProc && performance.now() < deadline) {
-    if (await isUnixSocketReachable(socketPath)) return;
+    if (await isUnixSocketReachable(socketPath)) return true;
     await Bun.sleep(10);
   }
+  return false;
 }
 
 async function spawnMiniUi(url: string, activationToken?: string): Promise<void> {
@@ -222,7 +225,8 @@ export async function runDaemonCli(argv = Bun.argv.slice(2)): Promise<void> {
   if (first === "-h" || first === "--help") return console.log(CLI_HELP);
   if (first === "ctl") return runCtl(argv.slice(1));
   if (first === "install") {
-    await installDesktopIntegration({ autostart: argv.includes("--autostart") });
+    const res = await installDesktopIntegration({ autostart: argv.includes("--autostart") });
+    if (res.gnomeOsdMessage) console.log(res.gnomeOsdMessage);
     return;
   }
 
@@ -301,6 +305,13 @@ export async function runDaemonCli(argv = Bun.argv.slice(2)): Promise<void> {
     controller,
     port: portOverride !== null && Number.isFinite(portOverride) ? portOverride : config.ui.port,
     writeRuntimeFile: portOverride === null,
+    onEnsureInputd: disableInputd
+      ? undefined
+      : async () => {
+          if (controller.getSnapshot().inputd.connected || (await maybeSpawnInputd(socketPath, false))) {
+            await controller.rescanInput();
+          }
+        },
     onOpenUi: (token) => void spawnMiniUi(apiServer.url, token),
     onQuit: () => void teardown(true),
   });

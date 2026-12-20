@@ -1,7 +1,6 @@
 export type DictationState =
   | "idle"
   | "ptt_recording"
-  | "double_tap_wait"
   | "handsfree_recording"
   | "committing"
   | "paused";
@@ -9,7 +8,6 @@ export type DictationState =
 export function isActiveDictationState(state: DictationState): boolean {
   return (
     state === "ptt_recording" ||
-    state === "double_tap_wait" ||
     state === "handsfree_recording" ||
     state === "committing"
   );
@@ -70,12 +68,8 @@ export interface HotkeyConfig {
   key: string;
   /** Key used to stop hands-free listening mode (default: "escape"). */
   stopKey: string;
-  /** Hold duration (ms) above which release commits immediately without waiting for double-tap. */
+  /** Hold duration (ms) after which a held trigger transitions from Hands-Free into Push-to-Talk (100–2000 ms). */
   holdThresholdMs: number;
-  /** Max gap (ms) after a short tap to upgrade into hands-free mode on a 2nd press. */
-  doubleTapWindowMs: number;
-  /** Minimum speech duration (ms) to commit a lone short tap instead of discarding accidental taps. */
-  minTapCommitMs: number;
 }
 
 export interface AudioConfig {
@@ -95,8 +89,7 @@ export interface ElevenLabsConfig {
   modelId: string;
   endpoint: string;
   authMode: "header" | "token";
-  pttCommitStrategy: CommitStrategy;
-  handsFreeCommitStrategy: CommitStrategy;
+  commitStrategy: CommitStrategy;
   language: string;
   secondaryLanguage: string;
   multilangMode: boolean;
@@ -160,6 +153,7 @@ export interface InputdStatus {
 export interface SetupStatus {
   inputAccess: {
     installed: boolean;
+    needsRelogin: boolean;
     rulePath: string;
     pkexecAvailable: boolean;
     grabbedCount: number;
@@ -225,6 +219,8 @@ export type StateBroadcast = Omit<StateSnapshot, "lastTranscript"> & {
 export type HotkeyInputEvent =
   | { type: "trigger_down"; ts?: number }
   | { type: "trigger_up"; ts?: number }
+  | { type: "ptt_start"; ts?: number }
+  | { type: "ptt_end"; ts?: number }
   | { type: "stop_key"; ts?: number }
   | { type: "cancel"; ts?: number }
   | { type: "handsfree_start"; ts?: number }
@@ -236,9 +232,9 @@ export type HotkeyInputEvent =
 
 export type StateMachineEffect =
   | { type: "start_session"; mode: TriggerMode }
-  | { type: "upgrade_to_handsfree" }
+  | { type: "set_session_mode"; mode: TriggerMode }
   | { type: "commit_session" }
   | { type: "cancel_session"; reason: string }
   | { type: "set_grab_escape"; enabled: boolean }
-  | { type: "schedule_double_tap_timeout"; delayMs: number }
-  | { type: "clear_double_tap_timeout" };
+  | { type: "schedule_hold_timeout"; delayMs: number }
+  | { type: "clear_hold_timeout" };

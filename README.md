@@ -37,19 +37,19 @@ curl -fsSL https://raw.githubusercontent.com/chuanqisun/openscribe/master/script
 
 1. Open **OpenScribe** from your app menu (or run `openscribe --open-ui`).
 2. Enter your **ElevenLabs API key** and click **Save** (stored in your OS keyring, or via `ELEVENLABS_API_KEY`).
-3. Configure **Dictation** options in the window or system tray menu: **Speakers** (`Only me`, `Everyone`, `Everyone + Names`), **Language** (primary, optional secondary, and mid-sentence switching), **Flush Mode**, and **Strip Fillers**.
-4. In **Setup**, choose your **Mic**, **Shortcut**, and optional toggles (**Keyboards** for global hotkeys across all keyboards with no relogin, **GNOME OSD** floating live preview pill, and **Autostart**).
+3. Configure **Dictation** options in the window or system tray menu: **Speakers** (`Only me` by default, `Everyone`, `Everyone + Names`), **Language** (primary, optional secondary, and mid-sentence switching), **Flush Mode**, and **Fillers** (`Strip` by default, or `Verbatim`).
+4. In **Setup**, choose your **Mic**, **Shortcut**, **Hold delay** (`100 ms`–`2 s`), and optional toggles (**Keyboards** for global hotkeys across all keyboards, **GNOME OSD** floating live preview pill — pre-installed automatically on GNOME with zero `sudo`, and **Autostart**).
 
 ### Controls
 
-| Action              | Default                   | Tray Indicator      |
-| :------------------ | :------------------------ | :------------------ |
-| **Push-to-Talk**    | Hold `Super + V`          | Red                 |
-| **Hands-Free**      | `Super + VV` (double tap) | Blue                |
-| **Stop Hands-Free** | `Escape`                  | Purple _(flushing)_ |
-| **Pause / Resume**  | Middle-click tray icon    | Gray                |
+| Action              | Default                       | Tray Indicator      |
+| :------------------ | :---------------------------- | :------------------ |
+| **Hands-Free**      | Tap `Super + V`               | Blue                |
+| **Push-to-Talk**    | Hold `Super + V` *(> 500 ms)* | Red                 |
+| **Stop Hands-Free** | `Escape` or `Super + V`       | Purple _(flushing)_ |
+| **Pause / Resume**  | Middle-click tray icon        | Gray                |
 
-Shortcuts are editable in the UI. Closing the window keeps OpenScribe running in the system tray.
+Audio capture starts immediately when `Super + V` is pressed; releasing early stays in hands-free mode, while continuing to hold `V` past the hold delay automatically switches to push-to-talk (release to commit). Shortcuts and hold delay are editable in the UI. Closing the window keeps OpenScribe running in the system tray.
 
 ## Uninstall
 

@@ -21,6 +21,6 @@ export interface InputBackend {
   stop(): void;
   updateBinding(config: HotkeyConfig): void;
   setGrabEscape(enabled: boolean): void;
-  rescan(): void;
+  rescan(): Promise<void> | void;
   typeText(text: string, delayMs: number): Promise<TextInjectionResult>;
 }

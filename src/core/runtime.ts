@@ -1,5 +1,6 @@
 import { $ } from "bun";
 import { joinPath, runCommand } from "./paths.ts";
+import { SetupManager } from "./setup.ts";
 
 declare const __OPENSCRIBE_VERSION__: string | undefined;
 
@@ -94,15 +95,16 @@ export async function ensureRuntimeAssets(homeDir?: string): Promise<string> {
 }
 
 /**
- * Registers desktop entry, hicolor SVG icon, `openscribe-ctl` shim, repairs any stale
- * GNOME OSD symlink across binary <-> source migrations, and optionally enables autostart.
+ * Registers desktop entry, hicolor SVG icon, `openscribe-ctl` shim, GNOME OSD
+ * extension (zero sudo, auto-enabled or pre-enabled for next login), and optional autostart.
  */
 export async function installDesktopIntegration(options?: {
   autostart?: boolean;
+  installGnomeOsd?: boolean;
   homeDir?: string;
   configHome?: string;
   binPath?: string;
-}): Promise<{ binPath: string; runtimeRoot: string }> {
+}): Promise<{ binPath: string; runtimeRoot: string; gnomeOsdMessage?: string }> {
   const homeDir = options?.homeDir ?? Bun.env.HOME ?? "/tmp";
   const dataHome = getDataHome(options?.homeDir);
   const configHome = getConfigHome(options?.homeDir, options?.configHome);
@@ -145,10 +147,15 @@ export async function installDesktopIntegration(options?: {
   ].join("\n");
   await Bun.write(joinPath(appsDir, "openscribe.desktop"), desktopEntry, { createPath: true });
 
-  // Heal existing GNOME OSD symlink if user migrated between --from-source and single binary.
-  const osdLink = joinPath(dataHome, "gnome-shell", "extensions", GNOME_EXT_UUID);
-  const osdSrc = joinPath(runtimeRoot, "shell", "gnome-osd");
-  await $`if [ -L ${osdLink} ]; then ln -sfn ${osdSrc} ${osdLink}; fi`.nothrow().quiet();
+  const setup = new SetupManager({ homeDir: options?.homeDir, configHome: options?.configHome });
+
+  // Install (or refresh symlink for) GNOME Floating OSD automatically with zero sudo.
+  let gnomeOsdMessage: string | undefined;
+  const shouldInstallOsd = options?.installGnomeOsd ?? (await setup.isGnomeSupported());
+  if (shouldInstallOsd) {
+    const res = await setup.installGnomeOsd({ runtimeRoot });
+    gnomeOsdMessage = res.message;
+  }
 
   const updateDb = Bun.which("update-desktop-database");
   if (updateDb) await runCommand([updateDb, appsDir]).catch(() => {});
@@ -158,9 +165,8 @@ export async function installDesktopIntegration(options?: {
   }
 
   if (options?.autostart) {
-    const { SetupManager } = await import("./setup.ts");
-    await new SetupManager({ homeDir, configHome }).setAutostart(true, binPath);
+    await setup.setAutostart(true, binPath);
   }
 
-  return { binPath, runtimeRoot };
+  return { binPath, runtimeRoot, gnomeOsdMessage };
 }

@@ -12,7 +12,7 @@ export function resolveInputdSocketPath(configured?: string): string {
 
 /**
  * Connects to `openscribe-inputd` over Unix domain socket (NDJSON) for both:
- * - Global hotkey interception (Super+V, Super+Double-V, dynamic Escape grab)
+ * - Global hotkey interception (Super+V tap/hold, dynamic Escape grab)
  * - Unified uinput virtual keyboard text injection
  *
  * Reconnects with exponential backoff if `openscribe-inputd` starts or restarts later.
@@ -21,6 +21,7 @@ export class InputdClient implements InputBackend {
   private readonly socketPath: string;
   private socket: BunSocket | null = null;
   private connected = false;
+  private connecting = false;
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectDelayMs = 150;
@@ -32,6 +33,7 @@ export class InputdClient implements InputBackend {
   private grabbedNames: string[] = [];
   private deniedNames: string[] = [];
   private readonly pendingTypeResolves: Array<() => void> = [];
+  private readonly pendingHelloResolves: Array<() => void> = [];
 
   constructor(
     binding: HotkeyConfig,
@@ -66,7 +68,8 @@ export class InputdClient implements InputBackend {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.flushPendingTypes();
+    this.flushWaiters(this.pendingTypeResolves);
+    this.flushWaiters(this.pendingHelloResolves);
     try {
       this.socket?.end();
     } catch {}
@@ -85,12 +88,25 @@ export class InputdClient implements InputBackend {
   }
 
   setGrabEscape(enabled: boolean): void {
+    if (this.grabEscape === enabled) return;
     this.grabEscape = enabled;
     this.sendJson({ type: "set_grab_escape", enabled });
   }
 
-  rescan(): void {
-    this.sendJson({ type: "rescan" });
+  rescan(timeoutMs = 700): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    const waitHello = this.awaitWaiter(this.pendingHelloResolves, timeoutMs);
+    if (this.connected) {
+      this.sendJson({ type: "rescan" });
+      return waitHello;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectDelayMs = 150;
+    void this.connect();
+    return waitHello;
   }
 
   async typeText(text: string, delayMs: number): Promise<{ injected: boolean; method: string }> {
@@ -99,20 +115,10 @@ export class InputdClient implements InputBackend {
       return { injected: false, method: "not_connected (start openscribe-inputd)" };
     }
 
-    const done = new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        const idx = this.pendingTypeResolves.indexOf(finish);
-        if (idx >= 0) this.pendingTypeResolves.splice(idx, 1);
-        resolve();
-      };
-      const timer = setTimeout(finish, Math.max(1500, text.length * (delayMs + 5) + 500));
-      this.pendingTypeResolves.push(finish);
-    });
-
+    const done = this.awaitWaiter(
+      this.pendingTypeResolves,
+      Math.max(1500, text.length * (delayMs + 5) + 500),
+    );
     this.sendJson({
       type: "type_text",
       text,
@@ -123,10 +129,24 @@ export class InputdClient implements InputBackend {
     return { injected: true, method: "uinput" };
   }
 
-  private flushPendingTypes(): void {
-    while (this.pendingTypeResolves.length > 0) {
-      this.pendingTypeResolves.shift()?.();
-    }
+  private awaitWaiter(list: Array<() => void>, timeoutMs: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const idx = list.indexOf(finish);
+        if (idx >= 0) list.splice(idx, 1);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      list.push(finish);
+    });
+  }
+
+  private flushWaiters(list: Array<() => void>): void {
+    while (list.length > 0) list.shift()?.();
   }
 
   private setConnected(val: boolean): void {
@@ -135,7 +155,7 @@ export class InputdClient implements InputBackend {
     if (!val) {
       this.grabbedNames = [];
       this.deniedNames = [];
-      this.flushPendingTypes();
+      this.flushWaiters(this.pendingTypeResolves);
     }
     if (changed) this.onConnectionChange?.(this.getStatus());
   }
@@ -150,35 +170,35 @@ export class InputdClient implements InputBackend {
   }
 
   private async connect(): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.connected || this.connecting) return;
+    this.connecting = true;
+    const onDisconnect = () => {
+      this.socket = null;
+      this.connecting = false;
+      this.setConnected(false);
+      this.flushWaiters(this.pendingHelloResolves);
+      this.scheduleReconnect();
+    };
     try {
-      this.socket = await Bun.connect({
+      await Bun.connect({
         unix: this.socketPath,
         socket: {
           open: (s) => {
             this.socket = s;
+            this.connecting = false;
             this.reconnectDelayMs = 150;
             this.parser.reset();
             this.setConnected(true);
             this.updateBinding(this.currentBinding);
-            this.setGrabEscape(this.grabEscape);
+            if (this.grabEscape) this.sendJson({ type: "set_grab_escape", enabled: true });
           },
           data: (_s, data) => this.parser.push(data),
-          close: () => {
-            this.socket = null;
-            this.setConnected(false);
-            this.scheduleReconnect();
-          },
-          error: () => {
-            this.socket = null;
-            this.setConnected(false);
-            this.scheduleReconnect();
-          },
+          close: onDisconnect,
+          error: onDisconnect,
         },
       });
     } catch {
-      this.setConnected(false);
-      this.scheduleReconnect();
+      onDisconnect();
     }
   }
 
@@ -194,6 +214,7 @@ export class InputdClient implements InputBackend {
           this.grabbedNames = Array.isArray(msg.grabbed_names) ? msg.grabbed_names : [];
           this.deniedNames = Array.isArray(msg.denied_names) ? msg.denied_names : [];
           this.onConnectionChange?.(this.getStatus());
+          this.flushWaiters(this.pendingHelloResolves);
           break;
         case "trigger_down":
         case "trigger_up":

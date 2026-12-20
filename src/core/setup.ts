@@ -1,3 +1,4 @@
+import { $ } from "bun";
 import { joinPath, pathExists, runCommand } from "./paths.ts";
 import {
   GNOME_EXT_UUID,
@@ -37,23 +38,63 @@ export async function resolveAppVersion(): Promise<string> {
   return (cachedVersion = "dev");
 }
 
-function isExtensionEnabledFromInfo(stdout: string): boolean {
-  return /^\s*(Enabled:\s*Yes|State:\s*(ACTIVE|ENABLED))\s*$/mi.test(stdout);
+/** Parses a GVariant `as` literal like `['a', 'b']` or `@as []` into string items. */
+export function parseGsettingsStringList(raw: string): string[] {
+  return [...raw.matchAll(/'((?:\\.|[^'\\])*)'/g)].map((m) => m[1]!.replace(/\\(.)/g, "$1"));
+}
+
+export function formatGsettingsStringList(items: string[]): string {
+  return items.length === 0
+    ? "@as []"
+    : `[${items.map((s) => `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`).join(", ")}]`;
+}
+
+const isExtEnabled = (stdout: string) => /^\s*(Enabled:\s*Yes|State:\s*(ACTIVE|ENABLED))\s*$/mi.test(stdout);
+
+async function setGsettingsListMember(
+  key: "enabled-extensions" | "disabled-extensions",
+  uuid: string,
+  present: boolean,
+): Promise<void> {
+  const gsettings = Bun.which("gsettings");
+  if (!gsettings) return;
+  const cur = await runCommand([gsettings, "get", "org.gnome.shell", key]);
+  if (!cur.ok) return;
+  const items = parseGsettingsStringList(cur.stdout);
+  if (present === items.includes(uuid)) return;
+  const next = present ? [...items, uuid] : items.filter((item) => item !== uuid);
+  await runCommand([gsettings, "set", "org.gnome.shell", key, formatGsettingsStringList(next)]);
+}
+
+async function tryEnableLoadedGnomeExt(gnomeExtBin: string): Promise<{ known: boolean; enabled: boolean }> {
+  const info = await runCommand([gnomeExtBin, "info", GNOME_EXT_UUID]);
+  if (!info.ok) return { known: false, enabled: false };
+  if (isExtEnabled(info.stdout)) return { known: true, enabled: true };
+  if (!(await runCommand([gnomeExtBin, "enable", GNOME_EXT_UUID])).ok) return { known: true, enabled: false };
+  const recheck = await runCommand([gnomeExtBin, "info", GNOME_EXT_UUID]);
+  return { known: true, enabled: recheck.ok && isExtEnabled(recheck.stdout) };
 }
 
 export class SetupManager {
   private readonly homeDir: string;
   private readonly dataHome: string;
   private readonly configHome: string;
+  private readonly isolatedHome: boolean;
 
   constructor(options?: { homeDir?: string; configHome?: string }) {
+    this.isolatedHome = Boolean(options?.homeDir);
     this.homeDir = options?.homeDir ?? Bun.env.HOME ?? "/tmp";
     this.dataHome = getDataHome(options?.homeDir);
     this.configHome = getConfigHome(options?.homeDir, options?.configHome);
   }
 
-  getAutostartPath(): string {
-    return joinPath(this.configHome, "autostart", "openscribe.desktop");
+  getAutostartPath(): string { return joinPath(this.configHome, "autostart", "openscribe.desktop"); }
+  getGnomeOsdTargetPath(): string { return joinPath(this.dataHome, "gnome-shell", "extensions", GNOME_EXT_UUID); }
+
+  async isGnomeSupported(): Promise<boolean> {
+    if (!Bun.which("gnome-extensions")) return false;
+    const desktop = (Bun.env.XDG_CURRENT_DESKTOP ?? "").toUpperCase();
+    return desktop.includes("GNOME") || (await pathExists(joinPath(this.dataHome, "gnome-shell")));
   }
 
   async isAutostartEnabled(): Promise<boolean> {
@@ -87,15 +128,9 @@ export class SetupManager {
       : joinPath(rootDir, "assets", "icons", "openscribe.svg");
 
     const entry = [
-      "[Desktop Entry]",
-      "Type=Application",
-      "Name=OpenScribe",
-      "Comment=Speech-to-text dictation daemon",
-      `Exec=${execLine}`,
-      `Icon=${iconValue}`,
-      "Terminal=false",
-      "X-GNOME-Autostart-enabled=true",
-      "",
+      "[Desktop Entry]", "Type=Application", "Name=OpenScribe",
+      "Comment=Speech-to-text dictation daemon", `Exec=${execLine}`, `Icon=${iconValue}`,
+      "Terminal=false", "X-GNOME-Autostart-enabled=true", "",
     ].join("\n");
 
     await Bun.write(path, entry, { createPath: true });
@@ -103,43 +138,31 @@ export class SetupManager {
   }
 
   async getStatus(inputd: InputdStatus): Promise<SetupStatus> {
-    const gnomeDir = joinPath(this.dataHome, "gnome-shell");
-    const extTarget = joinPath(gnomeDir, "extensions", GNOME_EXT_UUID);
-    const [ruleInstalled, gnomeDirExists, extInstalled, autostartEnabled, appVersion] = await Promise.all([
+    const [ruleInstalled, gnomeSupported, extInstalled, autostartEnabled, appVersion] = await Promise.all([
       Bun.file(UDEV_RULE_PATH).exists(),
-      pathExists(gnomeDir),
-      pathExists(extTarget),
+      this.isGnomeSupported(),
+      pathExists(this.getGnomeOsdTargetPath()),
       this.isAutostartEnabled(),
       resolveAppVersion(),
     ]);
 
-    const pkexecAvailable = Bun.which("pkexec") !== null;
     const gnomeExtBin = Bun.which("gnome-extensions");
-    const desktop = (Bun.env.XDG_CURRENT_DESKTOP ?? "").toUpperCase();
-    const gnomeSupported = Boolean(gnomeExtBin && (desktop.includes("GNOME") || gnomeDirExists));
-
     let extEnabled = false;
-    let needsRelogin = false;
-
-    if (gnomeSupported && extInstalled && gnomeExtBin) {
-      const info = await runCommand([gnomeExtBin, "info", GNOME_EXT_UUID]);
-      if (!info.ok) {
-        needsRelogin = true;
-      } else {
-        extEnabled = isExtensionEnabledFromInfo(info.stdout);
-        if (!extEnabled && (await runCommand([gnomeExtBin, "enable", GNOME_EXT_UUID])).ok) {
-          const recheck = await runCommand([gnomeExtBin, "info", GNOME_EXT_UUID]);
-          extEnabled = recheck.ok && isExtensionEnabledFromInfo(recheck.stdout);
-        }
-      }
+    let extNeedsRelogin = false;
+    if (gnomeSupported && extInstalled && gnomeExtBin && !this.isolatedHome) {
+      const probe = await tryEnableLoadedGnomeExt(gnomeExtBin);
+      extEnabled = probe.enabled;
+      extNeedsRelogin = !probe.known;
     }
 
+    const grabbedCount = inputd.grabbedNames.length;
     return {
       inputAccess: {
         installed: ruleInstalled,
+        needsRelogin: ruleInstalled && grabbedCount === 0,
         rulePath: UDEV_RULE_PATH,
-        pkexecAvailable,
-        grabbedCount: inputd.grabbedNames.length,
+        pkexecAvailable: Bun.which("pkexec") !== null,
+        grabbedCount,
         deniedCount: inputd.deniedNames.length,
         grabbedNames: [...inputd.grabbedNames],
         deniedNames: [...inputd.deniedNames],
@@ -148,14 +171,17 @@ export class SetupManager {
         supported: gnomeSupported,
         installed: extInstalled,
         enabled: extEnabled,
-        needsRelogin,
+        needsRelogin: extNeedsRelogin,
       },
       autostart: { enabled: autostartEnabled },
       app: { version: appVersion, repoUrl: REPO_URL },
     };
   }
 
-  private async runPrivilegedScript(scriptName: string, onRescan?: () => void): Promise<void> {
+  private async runPrivilegedScript(
+    scriptName: string,
+    onRescan?: () => void | Promise<void>,
+  ): Promise<void> {
     const pkexec = Bun.which("pkexec");
     const scriptPath = joinPath(getAppRoot(), "scripts", scriptName);
     if (!pkexec) throw new Error(`pkexec not found; run ${scriptPath} in a terminal.`);
@@ -164,33 +190,82 @@ export class SetupManager {
       if (res.code === 126 || res.code === 127) throw new Error("Authorization dismissed.");
       throw new Error(res.stderr || res.stdout || `${scriptName} failed (exit ${res.code})`);
     }
-    onRescan?.();
-    await Bun.sleep(250);
+    await onRescan?.();
   }
 
-  async installInputAccess(onRescan?: () => void): Promise<{ message: string }> {
+  async installInputAccess(
+    onRescan?: () => void | Promise<void>,
+    getInputd?: () => InputdStatus,
+  ): Promise<{ message: string }> {
     await this.runPrivilegedScript("install-input-access.sh", onRescan);
+
+    const st = getInputd?.();
+    if (!st) return { message: "Keyboard access rule installed." };
+    const grabbed = st.grabbedNames.length;
+    const denied = st.deniedNames.length;
+    if (grabbed === 0) return { message: "Keyboard access rule installed — re-login required to activate." };
+    if (denied > 0) {
+      return {
+        message: `Activated ${grabbed} keyboard${grabbed === 1 ? "" : "s"}; ${denied} still locked (re-login may be required).`,
+      };
+    }
     return { message: "All keyboards activated immediately (no relogin needed)." };
   }
 
-  async uninstallInputAccess(onRescan?: () => void): Promise<{ message: string }> {
+  async uninstallInputAccess(onRescan?: () => void | Promise<void>): Promise<{ message: string }> {
     await this.runPrivilegedScript("uninstall-input-access.sh", onRescan);
     return { message: "Keyboard udev rule removed and default ACLs restored." };
   }
 
-  async installGnomeOsd(): Promise<{ message: string }> {
-    const res = await runCommand([joinPath(getAppRoot(), "scripts", "install-gnome-osd.sh")]);
-    if (!res.ok) throw new Error(res.stderr || res.stdout || `install-gnome-osd.sh failed (exit ${res.code})`);
+  async installGnomeOsd(options?: {
+    runtimeRoot?: string;
+    touchSession?: boolean;
+  }): Promise<{ enabled: boolean; needsRelogin: boolean; message: string }> {
+    const extDir = joinPath(this.dataHome, "gnome-shell", "extensions");
+    const target = this.getGnomeOsdTargetPath();
+    const srcDir = joinPath(options?.runtimeRoot ?? getAppRoot(this.homeDir), "shell", "gnome-osd");
+
+    if ((await $`mkdir -p ${extDir} && rm -rf ${target} && ln -s ${srcDir} ${target}`.nothrow().quiet()).exitCode !== 0) {
+      throw new Error(`Failed to link GNOME OSD extension at ${target}`);
+    }
+
+    if (!(options?.touchSession ?? !this.isolatedHome)) {
+      return { enabled: false, needsRelogin: true, message: "GNOME Floating OSD installed (pre-enabled for next login)." };
+    }
+
+    const gnomeExtBin = Bun.which("gnome-extensions");
+    if (gnomeExtBin) {
+      const probe = await tryEnableLoadedGnomeExt(gnomeExtBin);
+      if (probe.enabled) {
+        return { enabled: true, needsRelogin: false, message: "GNOME Floating OSD installed and enabled." };
+      }
+      if (probe.known) {
+        return {
+          enabled: false,
+          needsRelogin: false,
+          message: "GNOME Floating OSD installed, but user extensions appear disabled in GNOME Shell.",
+        };
+      }
+    }
+
+    // GNOME Shell on Wayland only scans ~/.local/share/gnome-shell/extensions at session startup.
+    await setGsettingsListMember("disabled-extensions", GNOME_EXT_UUID, false);
+    await setGsettingsListMember("enabled-extensions", GNOME_EXT_UUID, true);
     return {
-      message: res.stdout.includes("Enabled GNOME Shell extension")
-        ? "GNOME Floating OSD installed and enabled."
-        : "Installed and pre-enabled — activates automatically on next login.",
+      enabled: false,
+      needsRelogin: true,
+      message: "GNOME Floating OSD installed and pre-enabled — re-login required to activate.",
     };
   }
 
-  async uninstallGnomeOsd(): Promise<{ message: string }> {
-    const res = await runCommand([joinPath(getAppRoot(), "scripts", "uninstall-gnome-osd.sh")]);
-    if (!res.ok) throw new Error(res.stderr || res.stdout || `uninstall-gnome-osd.sh failed (exit ${res.code})`);
+  async uninstallGnomeOsd(options?: { touchSession?: boolean }): Promise<{ message: string }> {
+    if (options?.touchSession ?? !this.isolatedHome) {
+      const gnomeExtBin = Bun.which("gnome-extensions");
+      if (gnomeExtBin) await runCommand([gnomeExtBin, "disable", GNOME_EXT_UUID]);
+      await setGsettingsListMember("enabled-extensions", GNOME_EXT_UUID, false);
+      await setGsettingsListMember("disabled-extensions", GNOME_EXT_UUID, false);
+    }
+    await $`rm -rf ${this.getGnomeOsdTargetPath()}`.nothrow().quiet();
     return { message: "GNOME Floating OSD removed." };
   }
 }

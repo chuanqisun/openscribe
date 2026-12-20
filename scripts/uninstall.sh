@@ -40,6 +40,17 @@ fi
 if command -v gnome-extensions >/dev/null 2>&1; then
   gnome-extensions disable "${GNOME_EXT_UUID}" >/dev/null 2>&1 || true
 fi
+if command -v gsettings >/dev/null 2>&1; then
+  UUID_RE="${GNOME_EXT_UUID//./\\.}"
+  for gkey in enabled-extensions disabled-extensions; do
+    CUR_EXT="$(gsettings get org.gnome.shell "${gkey}" 2>/dev/null || true)"
+    if [[ "${CUR_EXT}" == *"${GNOME_EXT_UUID}"* ]]; then
+      NEXT_EXT="$(printf '%s' "${CUR_EXT}" | sed -E "s/, *'${UUID_RE}'//g; s/'${UUID_RE}', *//g; s/'${UUID_RE}'//g")"
+      [[ "${NEXT_EXT}" == "[]" ]] && NEXT_EXT="@as []"
+      gsettings set org.gnome.shell "${gkey}" "${NEXT_EXT}" >/dev/null 2>&1 || true
+    fi
+  done
+fi
 if [[ -L "${GNOME_EXT_TARGET}" || -d "${GNOME_EXT_TARGET}" ]]; then
   rm -rf "${GNOME_EXT_TARGET}"
   echo "Removed GNOME OSD extension (${GNOME_EXT_TARGET})."

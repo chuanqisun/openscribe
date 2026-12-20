@@ -333,7 +333,7 @@ export class ElevenLabsScribeProvider implements SttProvider {
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) throw new Error("ElevenLabs API key is not configured.");
 
-    const speakerMode: SpeakerMode = this.config.speakerMode ?? "everyone";
+    const speakerMode: SpeakerMode = this.config.speakerMode ?? "only_me";
     const diarizeEnabled = speakerMode !== "everyone";
     const namedMode = speakerMode === "everyone_with_names";
     const onlyMeMode = speakerMode === "only_me";

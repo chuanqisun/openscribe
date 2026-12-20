@@ -1,29 +1,32 @@
 import { joinPath, writePrivateFile } from "./paths.ts";
 import { getConfigHome } from "./runtime.ts";
-import type { CommitStrategy, ElevenLabsConfig, OpenScribeConfig, SpeakerMode } from "./types.ts";
+import type { CommitStrategy, ElevenLabsConfig, HotkeyConfig, OpenScribeConfig, SpeakerMode } from "./types.ts";
 
 const VALID_SPEAKER_MODES = new Set<SpeakerMode>(["only_me", "everyone", "everyone_with_names"]);
 const VALID_COMMIT_STRATEGIES = new Set<CommitStrategy>(["manual", "turn_prediction", "vad"]);
 
-export function isSpeakerMode(value: unknown): value is SpeakerMode {
-  return typeof value === "string" && VALID_SPEAKER_MODES.has(value as SpeakerMode);
+export const HOLD_THRESHOLD_MIN_MS = 100;
+export const HOLD_THRESHOLD_MAX_MS = 2000;
+export const HOLD_THRESHOLD_STEP_MS = 100;
+
+export function normalizeHoldThresholdMs(value: unknown, fallback = 500): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  const clamped = Math.min(HOLD_THRESHOLD_MAX_MS, Math.max(HOLD_THRESHOLD_MIN_MS, value));
+  return Math.round(clamped / HOLD_THRESHOLD_STEP_MS) * HOLD_THRESHOLD_STEP_MS;
 }
 
-export function isCommitStrategy(value: unknown): value is CommitStrategy {
-  return typeof value === "string" && VALID_COMMIT_STRATEGIES.has(value as CommitStrategy);
-}
+export const isSpeakerMode = (v: unknown): v is SpeakerMode =>
+  typeof v === "string" && VALID_SPEAKER_MODES.has(v as SpeakerMode);
 
-export function getConfigDir(): string {
-  return joinPath(getConfigHome(), "openscribe");
-}
+export const isCommitStrategy = (v: unknown): v is CommitStrategy =>
+  typeof v === "string" && VALID_COMMIT_STRATEGIES.has(v as CommitStrategy);
+
+export const getConfigDir = (): string => joinPath(getConfigHome(), "openscribe");
+export const getConfigPath = (): string => joinPath(getConfigDir(), "config.json");
 
 export function getRuntimeDir(): string {
   const xdg = Bun.env.XDG_RUNTIME_DIR;
   return xdg && xdg.trim() ? xdg : `/tmp/openscribe-${process.getuid?.() ?? 1000}`;
-}
-
-export function getConfigPath(): string {
-  return joinPath(getConfigDir(), "config.json");
 }
 
 export const DEFAULT_CONFIG: OpenScribeConfig = {
@@ -31,9 +34,7 @@ export const DEFAULT_CONFIG: OpenScribeConfig = {
     modifier: "super",
     key: "v",
     stopKey: "escape",
-    holdThresholdMs: 250,
-    doubleTapWindowMs: 350,
-    minTapCommitMs: 180,
+    holdThresholdMs: 500,
   },
   audio: {
     backend: "auto",
@@ -47,13 +48,12 @@ export const DEFAULT_CONFIG: OpenScribeConfig = {
     modelId: "scribe_v3_live",
     endpoint: "api.elevenlabs.io",
     authMode: "header",
-    pttCommitStrategy: "turn_prediction",
-    handsFreeCommitStrategy: "turn_prediction",
+    commitStrategy: "turn_prediction",
     language: "en",
     secondaryLanguage: "",
     multilangMode: false,
-    speakerMode: "everyone",
-    noVerbatim: false,
+    speakerMode: "only_me",
+    noVerbatim: true,
     keyterms: [],
   },
   input: {
@@ -68,43 +68,61 @@ export const DEFAULT_CONFIG: OpenScribeConfig = {
   },
 };
 
+type LegacyElevenLabsPatch = Partial<ElevenLabsConfig> & {
+  speakerLock?: boolean;
+  pttCommitStrategy?: CommitStrategy;
+  handsFreeCommitStrategy?: CommitStrategy;
+};
+type LegacyHotkeyPatch = Partial<HotkeyConfig> & {
+  doubleTapWindowMs?: number;
+  minTapCommitMs?: number;
+};
+
 export function mergeConfig(base: OpenScribeConfig, patch: Partial<OpenScribeConfig>): OpenScribeConfig {
-  const rawEl = (patch.elevenlabs ?? {}) as Partial<ElevenLabsConfig> & { speakerLock?: boolean };
-  const mergedEl: ElevenLabsConfig & { speakerLock?: boolean } = {
-    ...base.elevenlabs,
-    ...rawEl,
-  };
-  // Migrate legacy `speakerLock` boolean from older config.json files cleanly.
-  if (!isSpeakerMode(rawEl.speakerMode) && typeof rawEl.speakerLock === "boolean") {
-    mergedEl.speakerMode = rawEl.speakerLock ? "only_me" : "everyone";
+  const { speakerLock, pttCommitStrategy, handsFreeCommitStrategy, ...restEl } =
+    (patch.elevenlabs ?? {}) as LegacyElevenLabsPatch;
+  const mergedEl: ElevenLabsConfig = { ...base.elevenlabs, ...restEl };
+
+  // Migrate legacy `speakerLock` boolean and dual commit-strategy fields.
+  if (!isSpeakerMode(restEl.speakerMode) && typeof speakerLock === "boolean") {
+    mergedEl.speakerMode = speakerLock ? "only_me" : "everyone";
   } else if (!isSpeakerMode(mergedEl.speakerMode)) {
     mergedEl.speakerMode = base.elevenlabs.speakerMode;
   }
-  delete mergedEl.speakerLock;
+
+  const legacyStrategy = handsFreeCommitStrategy ?? pttCommitStrategy;
+  if (!isCommitStrategy(restEl.commitStrategy) && isCommitStrategy(legacyStrategy)) {
+    mergedEl.commitStrategy = legacyStrategy;
+  } else if (!isCommitStrategy(mergedEl.commitStrategy)) {
+    mergedEl.commitStrategy = base.elevenlabs.commitStrategy;
+  }
 
   // Normalize language / secondaryLanguage (supporting legacy comma-separated `language: "en, es"`).
   const rawLangs = (mergedEl.language ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   mergedEl.language = rawLangs[0] ?? "";
-  let secondary = (mergedEl.secondaryLanguage ?? "").trim();
-  if (!secondary && rawLangs.length > 1) secondary = rawLangs.slice(1).join(", ");
-  const secondaryList = secondary
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s && s !== mergedEl.language);
+  const secondary = (mergedEl.secondaryLanguage ?? "").trim() || rawLangs.slice(1).join(", ");
+  const secondaryList = secondary.split(",").map((s) => s.trim()).filter((s) => s && s !== mergedEl.language);
   mergedEl.secondaryLanguage = mergedEl.language ? [...new Set(secondaryList)].join(", ") : "";
   mergedEl.multilangMode = Boolean(mergedEl.multilangMode);
-  if (!isCommitStrategy(mergedEl.pttCommitStrategy)) {
-    mergedEl.pttCommitStrategy = base.elevenlabs.pttCommitStrategy;
-  }
-  if (!isCommitStrategy(mergedEl.handsFreeCommitStrategy)) {
-    mergedEl.handsFreeCommitStrategy = base.elevenlabs.handsFreeCommitStrategy;
-  }
+  if (typeof mergedEl.noVerbatim !== "boolean") mergedEl.noVerbatim = base.elevenlabs.noVerbatim;
+
+  // Normalize hotkey config and migrate legacy double-tap schema (holdThresholdMs=250 -> 500).
+  const { doubleTapWindowMs, minTapCommitMs, ...restHk } = (patch.hotkey ?? {}) as LegacyHotkeyPatch;
+  const rawThreshold =
+    (doubleTapWindowMs !== undefined || minTapCommitMs !== undefined) && restHk.holdThresholdMs === 250
+      ? base.hotkey.holdThresholdMs
+      : (restHk.holdThresholdMs ?? base.hotkey.holdThresholdMs);
+  const mergedHotkey: HotkeyConfig = {
+    ...base.hotkey,
+    ...restHk,
+    holdThresholdMs: normalizeHoldThresholdMs(rawThreshold, base.hotkey.holdThresholdMs),
+  };
 
   const mergedAudio = { ...base.audio, ...(patch.audio ?? {}) };
   mergedAudio.deviceId = (mergedAudio.deviceId ?? "").trim() || "default";
 
   return {
-    hotkey: { ...base.hotkey, ...(patch.hotkey ?? {}) },
+    hotkey: mergedHotkey,
     audio: mergedAudio,
     elevenlabs: mergedEl,
     input: { ...base.input, ...(patch.input ?? {}) },
@@ -114,9 +132,7 @@ export function mergeConfig(base: OpenScribeConfig, patch: Partial<OpenScribeCon
 
 export async function loadConfig(configPath = getConfigPath()): Promise<OpenScribeConfig> {
   try {
-    const raw = await Bun.file(configPath).text();
-    const parsed = JSON.parse(raw) as Partial<OpenScribeConfig>;
-    return mergeConfig(DEFAULT_CONFIG, parsed);
+    return mergeConfig(DEFAULT_CONFIG, JSON.parse(await Bun.file(configPath).text()) as Partial<OpenScribeConfig>);
   } catch {
     return structuredClone(DEFAULT_CONFIG);
   }
@@ -128,18 +144,8 @@ export async function saveConfig(config: OpenScribeConfig, configPath = getConfi
 
 /** Map friendly key names to Linux evdev keycodes (from linux/input-event-codes.h). */
 export const EVDEV_KEYCODES: Record<string, number> = {
-  escape: 1,
-  esc: 1,
-  space: 57,
-  tab: 15,
-  enter: 28,
-  backspace: 14,
-  super: 125, // KEY_LEFTMETA
-  leftmeta: 125,
-  rightmeta: 126,
-  ctrl: 29, // KEY_LEFTCTRL
-  alt: 56, // KEY_LEFTALT
-  shift: 42, // KEY_LEFTSHIFT
+  escape: 1, esc: 1, space: 57, tab: 15, enter: 28, backspace: 14,
+  super: 125, leftmeta: 125, rightmeta: 126, ctrl: 29, alt: 56, shift: 42,
   a: 30, b: 48, c: 46, d: 32, e: 18, f: 33, g: 34, h: 35, i: 23, j: 36,
   k: 37, l: 38, m: 50, n: 49, o: 24, p: 25, q: 16, r: 19, s: 31, t: 20,
   u: 22, v: 47, w: 17, x: 45, y: 21, z: 44,
@@ -147,6 +153,5 @@ export const EVDEV_KEYCODES: Record<string, number> = {
   f9: 67, f10: 68, f11: 87, f12: 88,
 };
 
-export function resolveEvdevCode(name: string, fallback: number): number {
-  return EVDEV_KEYCODES[name.trim().toLowerCase()] ?? fallback;
-}
+export const resolveEvdevCode = (name: string, fallback: number): number =>
+  EVDEV_KEYCODES[name.trim().toLowerCase()] ?? fallback;

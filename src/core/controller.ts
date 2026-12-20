@@ -70,7 +70,7 @@ export class OpenScribeController {
 
   private activeSession: ActiveSession | null = null;
   private nextSessionId = 1;
-  private doubleTapTimer: ReturnType<typeof setTimeout> | null = null;
+  private holdTimer: ReturnType<typeof setTimeout> | null = null;
 
   private rmsLevel = 0;
   private interimText = "";
@@ -118,22 +118,23 @@ export class OpenScribeController {
   }
 
   shutdown(): void {
-    this.clearDoubleTapTimer();
+    this.clearHoldTimer();
     if (this.activeSession) this.abortActiveSession("shutdown");
     this.textInjector.stop?.();
     this.inputBackend.stop();
   }
 
-  getConfig(): OpenScribeConfig {
-    return structuredClone(this.config);
-  }
+  getConfig(): OpenScribeConfig { return structuredClone(this.config); }
 
   async updateConfig(patch: Partial<OpenScribeConfig>): Promise<OpenScribeConfig> {
-    const prevHotkey = this.config.hotkey;
+    const prev = this.config.hotkey;
     this.config = mergeConfig(this.config, patch);
-    if (patch.hotkey && JSON.stringify(prevHotkey) !== JSON.stringify(this.config.hotkey)) {
-      this.sm.updateConfig(this.config.hotkey);
-      this.inputBackend.updateBinding(this.config.hotkey);
+    const next = this.config.hotkey;
+    const bindingChanged =
+      prev.modifier !== next.modifier || prev.key !== next.key || prev.stopKey !== next.stopKey;
+    if (bindingChanged || prev.holdThresholdMs !== next.holdThresholdMs) {
+      this.sm.updateConfig(next);
+      if (bindingChanged) this.inputBackend.updateBinding(next);
     }
     this.onConfigUpdated?.(this.config);
     await saveConfig(this.config);
@@ -148,10 +149,7 @@ export class OpenScribeController {
     if (typeof patch.language === "string") nextEl.language = patch.language.trim();
     if (typeof patch.secondaryLanguage === "string") nextEl.secondaryLanguage = patch.secondaryLanguage.trim();
     if (typeof patch.multilangMode === "boolean") nextEl.multilangMode = patch.multilangMode;
-    if (isCommitStrategy(patch.commitStrategy)) {
-      nextEl.pttCommitStrategy = patch.commitStrategy;
-      nextEl.handsFreeCommitStrategy = patch.commitStrategy;
-    }
+    if (isCommitStrategy(patch.commitStrategy)) nextEl.commitStrategy = patch.commitStrategy;
     if (typeof patch.noVerbatim === "boolean") nextEl.noVerbatim = patch.noVerbatim;
 
     const deviceId = typeof patch.deviceId === "string" ? patch.deviceId.trim() : "";
@@ -161,9 +159,7 @@ export class OpenScribeController {
     });
   }
 
-  async listDevices(): Promise<AudioDevice[]> {
-    return this.audioBackend ? this.audioBackend.listDevices() : [];
-  }
+  listDevices(): Promise<AudioDevice[]> { return this.audioBackend ? this.audioBackend.listDevices() : Promise.resolve([]); }
 
   async getSecretStatus(): Promise<SecretStatus> {
     this.secretStatus = await this.secretStore.getStatus();
@@ -184,9 +180,7 @@ export class OpenScribeController {
     return this.secretStatus;
   }
 
-  getLogs(): LogEntry[] {
-    return [...this.logs];
-  }
+  getLogs(): LogEntry[] { return [...this.logs]; }
 
   getSnapshot(): StateSnapshot {
     return {
@@ -207,31 +201,17 @@ export class OpenScribeController {
       language: this.config.elevenlabs.language,
       secondaryLanguage: this.config.elevenlabs.secondaryLanguage,
       multilangMode: this.config.elevenlabs.multilangMode,
-      commitStrategy: this.config.elevenlabs.handsFreeCommitStrategy || "turn_prediction",
+      commitStrategy: this.config.elevenlabs.commitStrategy || "turn_prediction",
       noVerbatim: this.config.elevenlabs.noVerbatim,
     };
   }
 
   /** Subscribes to semantic state/transcript changes (never spammed by raw audio chunks). */
-  subscribe(fn: (snapshot: StateSnapshot) => void): () => void {
-    this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
-  }
-
+  subscribe(fn: (snapshot: StateSnapshot) => void): () => void { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   /** Subscribes to lightweight high-frequency microphone RMS level updates (0..1). */
-  subscribeRms(fn: (level: number) => void): () => void {
-    this.rmsListeners.add(fn);
-    return () => this.rmsListeners.delete(fn);
-  }
-
-  subscribeLogs(fn: (entry: LogEntry) => void): () => void {
-    this.logListeners.add(fn);
-    return () => this.logListeners.delete(fn);
-  }
-
-  setUiWindowFocused(focused: boolean): void {
-    this.uiWindowFocused = focused;
-  }
+  subscribeRms(fn: (level: number) => void): () => void { this.rmsListeners.add(fn); return () => this.rmsListeners.delete(fn); }
+  subscribeLogs(fn: (entry: LogEntry) => void): () => void { this.logListeners.add(fn); return () => this.logListeners.delete(fn); }
+  setUiWindowFocused(focused: boolean): void { this.uiWindowFocused = focused; }
 
   clearTranscript(): void {
     this.lastTranscript = "";
@@ -241,13 +221,8 @@ export class OpenScribeController {
     this.emitSnapshot();
   }
 
-  rescanInput(): void {
-    this.inputBackend.rescan();
-  }
-
-  logMessage(level: LogEntry["level"], message: string): void {
-    this.log(level, message);
-  }
+  async rescanInput(): Promise<void> { await this.inputBackend.rescan(); }
+  logMessage(level: LogEntry["level"], message: string): void { this.log(level, message); }
 
   notifyInputdConnectionChange(): void {
     const st = this.inputBackend.getStatus();
@@ -273,10 +248,15 @@ export class OpenScribeController {
         case "start_session":
           void this.startSession(eff.mode);
           break;
-        case "upgrade_to_handsfree":
+        case "set_session_mode":
           if (this.activeSession) {
-            this.activeSession.mode = "handsfree";
-            this.log("info", "Upgraded live session to Hands-Free mode (press Escape to stop).");
+            this.activeSession.mode = eff.mode;
+            this.log(
+              "info",
+              eff.mode === "ptt"
+                ? "Hold threshold reached — switched to Push-to-Talk (release to commit)."
+                : "Switched live session to Hands-Free mode (press Escape or shortcut to stop).",
+            );
           }
           break;
         case "commit_session":
@@ -288,25 +268,25 @@ export class OpenScribeController {
         case "set_grab_escape":
           this.inputBackend.setGrabEscape(eff.enabled);
           break;
-        case "schedule_double_tap_timeout":
-          this.clearDoubleTapTimer();
-          this.doubleTapTimer = setTimeout(() => {
-            this.doubleTapTimer = null;
-            this.applyEffects(this.sm.onDoubleTapTimeout());
+        case "schedule_hold_timeout":
+          this.clearHoldTimer();
+          this.holdTimer = setTimeout(() => {
+            this.holdTimer = null;
+            this.applyEffects(this.sm.onHoldTimeout());
             this.emitSnapshot();
           }, eff.delayMs);
           break;
-        case "clear_double_tap_timeout":
-          this.clearDoubleTapTimer();
+        case "clear_hold_timeout":
+          this.clearHoldTimer();
           break;
       }
     }
   }
 
-  private clearDoubleTapTimer(): void {
-    if (this.doubleTapTimer) {
-      clearTimeout(this.doubleTapTimer);
-      this.doubleTapTimer = null;
+  private clearHoldTimer(): void {
+    if (this.holdTimer) {
+      clearTimeout(this.holdTimer);
+      this.holdTimer = null;
     }
   }
 
@@ -350,7 +330,9 @@ export class OpenScribeController {
         if (this.activeSession?.id !== sessionId) return;
         this.lastError = err.message;
         this.log("error", `Audio capture error: ${err.message}`);
-        this.abortActiveSession("audio_error");
+        this.abortActiveSession("audio_error", false);
+        this.applyEffects(this.sm.onSessionFinished());
+        this.emitSnapshot();
       },
     });
 
@@ -416,10 +398,7 @@ export class OpenScribeController {
         let lastResult: Awaited<ReturnType<SttProvider["transcribeStream"]>> | null = null;
 
         while (!abortController.signal.aborted) {
-          const activeStrategy =
-            session.mode === "handsfree"
-              ? this.config.elevenlabs.handsFreeCommitStrategy
-              : this.config.elevenlabs.pttCommitStrategy;
+          const activeStrategy = this.config.elevenlabs.commitStrategy || "turn_prediction";
           streamFlushedSegments = 0;
 
           try {
@@ -460,7 +439,7 @@ export class OpenScribeController {
             if (session.mode === "handsfree" && !session.committing && !abortController.signal.aborted) {
               reconnectAttempts = 0;
               markReconnect();
-              this.log("info", "Hands-Free stream refreshed; continuing to listen until Escape.");
+              this.log("info", "Hands-Free stream refreshed; continuing to listen until stopped.");
               continue;
             }
             break;
@@ -554,7 +533,7 @@ export class OpenScribeController {
     this.emitSnapshot();
   }
 
-  private abortActiveSession(reason: string): void {
+  private abortActiveSession(reason: string, emit = true): void {
     const session = this.activeSession;
     if (!session) return;
     this.activeSession = null;
@@ -565,7 +544,7 @@ export class OpenScribeController {
     this.interimText = "";
     this.setRms(0);
     this.log("info", `Session aborted (${reason}).`);
-    this.emitSnapshot();
+    if (emit) this.emitSnapshot();
   }
 
   private async injectText(text: string): Promise<void> {

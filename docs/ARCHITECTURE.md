@@ -7,7 +7,7 @@
 ## 1. Executive Summary & Recommended Stack
 
 OpenScribe uses a **modular daemon + thin native shells** architecture optimized for three goals:
-1. **Zero-drop, low-latency Push-to-Talk & Hands-Free dictation** (`Super+V`, `Super+Double-V`, `Escape`) with deterministic precedence over OS shortcuts.
+1. **Zero-drop, low-latency Hands-Free & Push-to-Talk dictation** (unified `Super+V` tap/hold + `Escape`) with deterministic precedence over OS shortcuts.
 2. **Ultra-lightweight footprint (~20–45 MB idle RSS, 0 MB WebKit RAM in background)** — no Electron, no Rust/Tauri compilation bottleneck.
 3. **Sub-second (<100 ms) AI iteration feedback loop** — unified TypeScript/ESM codebase with Bun's native bundler + HMR, plus one tiny (~350 LOC) zero-dependency C99 input daemon that compiles in <80 ms with stock `gcc`.
 
@@ -50,7 +50,7 @@ flowchart LR
     end
 
     KBD --> INPUTD
-    INPUTD -- "NDJSON: ptt_start / ptt_end /<br/>handsfree_start / escape" --> SM
+    INPUTD -- "NDJSON: trigger_down / trigger_up /<br/>stop_key" --> SM
     CTL -- "HTTP / Unix IPC" --> API --> SM
     SM -- "T=0ms start capture" --> AUD --> BUF --> STT
     SEC --> STT
@@ -84,15 +84,12 @@ Verified directly on Ubuntu 26.04.1 LTS (`gnome-shell 50.1`, `libmutter-18`, `li
      2. **Emits `KEY_F24` down/up + synthetic `KEY_LEFTMETA` up** to `uinput`.
         - *Verified XKB pitfall:* `KEY_F20`–`KEY_F23` map to `XF86AudioMicMute` and `XF86Touchpad*` in Ubuntu's `xkeyboard-config`! **`KEY_F24` (evdev 194)** maps cleanly to inert `F24`.
         - Mutter sees an intervening keypress before `Super` release, clearing `overlay_key_only_pressed` (**Overview never pops up**), AND `wl_seat` now has **zero held modifiers** even while the user's finger rests on `Super` (**eliminating stuck `Super+L` lock-screen bugs during typing!**).
-     3. Sends `{"type":"key_down","combo":"super+v"}` immediately over Unix socket IPC.
-2. **Seamless Push-to-Talk + Dual-Style `Super+Double-V` + Dynamic `Escape`:**
-   - Every `Super+V` press starts audio capture at **T=0 ms** (zero delay waiting to see if it's a double-tap!).
-   - If the user holds `Super+V` (`>= 250 ms`), releasing either `V` or `Super` transitions directly to `COMMITTING` (0 ms double-tap penalty).
-   - If the user taps `Super+V` briefly (`< 250 ms`), the state machine opens a `350 ms` double-tap window while continuing to buffer audio:
-     - **Style A (hold Super, tap V twice):** `Super↓ V↓ V↑ V↓` → seamlessly upgrades the live recording into `HANDSFREE_ACTIVE`!
-     - **Style B (tap Super+V twice):** `Super↓ V↓ V↑ Super↑ Super↓ V↓` → seamlessly upgrades into `HANDSFREE_ACTIVE`!
-     - If no second tap arrives within `350 ms` and speech was <150 ms, discards accidental micro-tap cleanly without wasting API calls.
-   - While in `HANDSFREE_ACTIVE`, the daemon instructs `openscribe-inputd` to set `grab_escape = true`. Pressing `Escape` is **swallowed before reaching the focused window** and cleanly commits/stops dictation. When `IDLE`, `Escape` passes through untouched.
+     3. Sends `{"type":"trigger_down"}` immediately over Unix socket IPC and keeps swallowing `KEY_V` (including repeats) until `KEY_V` itself is released (`{"type":"trigger_up"}`), so releasing `Super` while continuing to hold `V` stays cleanly in Push-to-Talk without leaking `v`.
+2. **Unified `Super+V` (Tap = Hands-Free, Hold = Push-to-Talk) + Dynamic `Escape`:**
+   - Every `Super+V` press starts audio capture at **T=0 ms** in `handsfree_recording` (blue indicator, `grab_escape = true`) and starts a configurable hold timer (`holdThresholdMs`, default `500 ms`, adjustable `100 ms`–`2 s` in `100 ms` steps) — zero delay waiting to classify tap vs hold.
+   - **Tap (`release < holdThresholdMs`):** releasing `V` cancels the hold timer and stays seamlessly in Hands-Free listening until stopped with `Escape` or another `Super+V` tap.
+   - **Hold (`held >= holdThresholdMs`):** when the hold timer fires while `V` is still held (with or without `Super`), the live audio stream switches seamlessly to `ptt_recording` (red indicator) without interrupting capture; releasing `V` immediately transitions to `committing`.
+   - Pressing `Escape` while in Hands-Free commits cleanly without reaching the focused window; pressing `Escape` while still holding `V` cancels cleanly. When `IDLE`, `Escape` passes through untouched.
 3. **KMonad & Multi-Keyboard Coexistence (Verified on Local Host):**
    - Devices already grabbed by KMonad (`event3`) return `EBUSY` on `EVIOCGRAB` and are gracefully skipped.
    - `openscribe-inputd` grabs KMonad's virtual output (`KMonad output`, `event24`) AND external keyboards (`Dygma Raise Keyboard`, `event12`), while ignoring its own virtual keyboard (`OpenScribe Virtual Keyboard`, vendor `0x1D6B`, product `0x05C1`) to prevent feedback loops.
@@ -103,7 +100,7 @@ Verified directly on Ubuntu 26.04.1 LTS (`gnome-shell 50.1`, `libmutter-18`, `li
    - **Interim results:** Never fake inline interim text using `Backspace` spam (corrupts terminals, Vim, and undo stacks). Display live `partial_transcript` in the non-focus-stealing **floating OSD HUD** (and Mini UI), then commit finalized text cleanly.
 5. **Stateless-First Security & Privilege Model (No `systemd` Required):**
    - **Zero-install default:** `daemon.ts` auto-builds and auto-spawns `dist/openscribe-inputd` as a managed child process (cleaned up on exit). Any keyboard with existing user ACLs (e.g., `Dygma Raise Keyboard`) + `/dev/uinput` works immediately with zero installation.
-   - **Reversible 2-line `uaccess` udev rule (`scripts/install-input-access.sh` / `uninstall-input-access.sh`):** To also intercept `KMonad output` and built-in laptop keyboards without adding `$USER` to `input` or installing a `systemd` service, installs `/etc/udev/rules.d/70-openscribe.rules` (numbered before `73-seat-late.rules`) using `systemd-logind`'s dynamic `TAG+="uaccess"` seat ACLs (applies instantaneously via `udevadm trigger --action=change`, zero relogin, 100% removable).
+   - **Reversible 2-line `uaccess` udev rule (`scripts/install-input-access.sh` / `uninstall-input-access.sh`):** To also intercept `KMonad output` and built-in laptop keyboards without adding `$USER` to `input` or installing a `systemd` service, installs `/etc/udev/rules.d/70-openscribe.rules` (numbered before `73-seat-late.rules`) using `systemd-logind`'s dynamic `TAG+="uaccess"` seat ACLs (`udevadm trigger --action=change`, 100% removable). Installing via the UI automatically spawns/rescans `openscribe-inputd`, and surfaces `Re-login required` if 0 keyboards are active afterward.
 
 ---
 
@@ -127,7 +124,7 @@ Empirical benchmarks on this Ubuntu 26.04.1 machine (`PipeWire 1.6.2` + `WirePlu
 
 Modeled directly on [`chuanqisun/code/half-duplex-transcription`](https://github.com/chuanqisun/code/tree/master/half-duplex-transcription):
 
-1. **Endpoint:** `wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v3_live&audio_format=pcm_16000&commit_strategy=manual` (with configurable `model_id`, `language_code`, `no_verbatim`, `keyterms`, and `handsFreeCommitStrategy`: `manual` | `turn_prediction` | `vad`).
+1. **Endpoint:** `wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v3_live&audio_format=pcm_16000&commit_strategy=turn_prediction` (with configurable `model_id`, `language_code`, `secondary_languages`, `multilang_mode`, `diarize`, `infer_speaker_names`, `no_verbatim`, `keyterms`, and `commitStrategy`: `turn_prediction` | `vad` | `manual`).
 2. **Direct Header Auth:** Because the Bun daemon is not a browser, it passes `headers: { "xi-api-key": apiKey }` directly on WebSocket upgrade (skipping the `/v1/single-use-token/realtime_scribe` HTTP roundtrip and cutting ~100 ms off startup). Single-use token exchange remains supported as an optional fallback.
 3. **Zero-Drop Pre-Connection Buffering (`T=0 ms`):**
    - Keydown launches **PipeWire capture** and **WebSocket handshake** in parallel.
@@ -149,9 +146,9 @@ Modeled directly on [`chuanqisun/code/half-duplex-transcription`](https://github
   - Auto-sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` if `/proc/driver/nvidia` exists.
 - **Tray (`shell/tray.gjs`):**
   - Connects to the daemon over stdin/stdout NDJSON (zero port/auth plumbing, dies cleanly with daemon).
-  - Pure `Gio.DBus` implementation of `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` (zero GTK3, zero deprecated `libayatana`), exposing state icons (`idle`, `ptt`, `handsfree`, `committing`, `paused`, `error`), `XAyatanaLabel` top-bar live text, middle-click Pause/Resume, and nested submenus mirroring the Main App's Dictation model (Speakers, Language + Secondary + Mid-sentence switching, Flush Mode, Strip Fillers).
-- **3-Tier Non-Focus-Stealing OSD (Live Status + RMS Level + Interim Transcript):**
-  1. **GNOME Shell 48–50 (`shell/gnome-osd/`):** ~120 LOC ESM extension rendering a click-through `St.BoxLayout` bottom-center pill inside `Main.uiGroup` over all windows (including fullscreen), driven by daemon HTTP/WS or Session D-Bus. Zero focus steal.
+  - Pure `Gio.DBus` implementation of `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` (zero GTK3, zero deprecated `libayatana`), exposing state icons (`idle`, `ptt`, `handsfree`, `committing`, `paused`, `error`), `XAyatanaLabel` top-bar live text, middle-click Pause/Resume, and nested submenus mirroring the Main App's Dictation model (Mic, Speakers, Language + Secondary + Mid-sentence switching, Flush Mode, Fillers `Strip` / `Verbatim`).
+- **3-Tier Non-Focus-Stealing OSD (Live Status + Interim Transcript):**
+  1. **GNOME Shell 48–50 (`shell/gnome-osd/`):** ~150 LOC ESM extension rendering a click-through `St.BoxLayout` bottom-center pill inside `Main.uiGroup` over all windows (including fullscreen), driven by daemon WS (`role=osd`). Installed and pre-enabled automatically during `openscribe install` with zero `sudo` (GNOME Shell on Wayland discovers newly added local extensions on next login; once loaded, re-enabling hot-reloads in <100 ms), and toggleable anytime in the UI.
   2. **Sway / Hyprland / Niri / KDE Plasma 6:** Thin GJS `gtk4-layer-shell` (`Layer.OVERLAY`, `KeyboardMode.NONE`) script subscribing to the same daemon state stream.
   3. **Zero-Install Immediate Fallback:** `XAyatanaLabel` on the top panel tray icon (works immediately on Ubuntu 26.04 with zero relogin and zero focus steal).
 
@@ -168,6 +165,6 @@ Modeled directly on [`chuanqisun/code/half-duplex-transcription`](https://github
   - `GET /api/v1/devices` — live probed audio backend & microphone list (with default marker).
   - `GET/PATCH /api/v1/config` — modular hotkeys, microphone, model, commit strategy, injection backend.
   - `GET/PUT/DELETE /api/v1/secrets/elevenlabs` — save/clear API key securely without ever echoing the raw secret back.
-  - `POST /api/v1/action/:name` — `ptt-start`, `ptt-end`, `handsfree-start`, `handsfree-stop`, `handsfree-toggle`, `pause`, `resume`, `toggle-pause`, `cancel`, `open-ui`, `quit`.
+  - `POST /api/v1/action/:name` — `ptt-start`, `ptt-end`, `trigger-down`, `trigger-up`, `handsfree-start`, `handsfree-stop`, `handsfree-toggle`, `stop`, `pause`, `resume`, `toggle-pause`, `cancel`, `open-ui`, `quit`.
   - `WS /ws` — real-time state, audio RMS meter, partial/final transcripts, and log stream for the Mini UI, GNOME OSD extension, and third-party integrations.
-  - Unix socket (`$XDG_RUNTIME_DIR/openscribe.sock`) + `openscribe-ctl` CLI for zero-overhead local scripting & WM keybind integration.
+  - `openscribe-ctl` CLI (`$XDG_RUNTIME_DIR/openscribe.runtime.json` token-authenticated local HTTP) for zero-overhead local scripting & WM keybind integration.

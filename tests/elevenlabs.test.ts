@@ -77,6 +77,7 @@ describe("ElevenLabsScribeProvider (scribe_v3_live protocol)", () => {
           ...DEFAULT_CONFIG.elevenlabs,
           modelId: "scribe_v3_live",
           language: "en, es",
+          speakerMode: "everyone",
           noVerbatim: true,
           keyterms: ["OpenScribe", "Wayland"],
         },
@@ -395,6 +396,7 @@ describe("ElevenLabsScribeProvider (scribe_v3_live protocol)", () => {
             language: "en",
             secondaryLanguage: "zh",
             multilangMode: true,
+            speakerMode: "everyone",
           },
           { wsBaseUrlOverride: `ws://127.0.0.1:${mockServer.port}/realtime` },
         );

@@ -135,12 +135,12 @@ let menuState = {
   paused: false,
   handsFree: false,
   deviceId: "default",
-  speakerMode: "everyone",
+  speakerMode: "only_me",
   language: "en",
   secondaryLanguage: "",
   multilangMode: false,
   commitStrategy: "turn_prediction",
-  noVerbatim: false,
+  noVerbatim: true,
 };
 let lastMenuKey = JSON.stringify(menuState);
 let menuRevision = 1;
@@ -211,7 +211,7 @@ function indexTree(node) {
 
 function rebuildMenuItems() {
   const s = menuState;
-  const speakerLabel = SPEAKER_MODES.find((m) => m.mode === s.speakerMode)?.label ?? "Everyone";
+  const speakerLabel = SPEAKER_MODES.find((m) => m.mode === s.speakerMode)?.label ?? "Only me";
   const flushShort = FLUSH_MODES.find((m) => m.strategy === s.commitStrategy)?.short ?? "Turn Prediction";
   const hasPrimary = Boolean(s.language);
 
@@ -266,7 +266,10 @@ function rebuildMenuItems() {
           toggleItem(id, label, true, s.commitStrategy === strategy, () => emitPatch({ commitStrategy: strategy })),
         ),
       ),
-      toggleItem(40, "Strip Fillers", false, s.noVerbatim, () => emitPatch({ noVerbatim: !s.noVerbatim })),
+      submenuItem(40, `Fillers: ${s.noVerbatim ? "Strip" : "Verbatim"}`, [
+        toggleItem(41, "Strip", true, s.noVerbatim, () => emitPatch({ noVerbatim: true })),
+        toggleItem(42, "Verbatim", true, !s.noVerbatim, () => emitPatch({ noVerbatim: false })),
+      ]),
       sepItem(49),
       actionItem(5, "Quit OpenScribe", () => {
         emit({ action: "quit" });
@@ -402,7 +405,7 @@ function handleDaemonMessage(raw) {
         ? "openscribe-committing"
         : msg.state === "handsfree_recording"
           ? "openscribe-handsfree"
-          : msg.state === "ptt_recording" || msg.state === "double_tap_wait"
+          : msg.state === "ptt_recording"
             ? "openscribe-ptt"
             : msg.error
               ? "openscribe-error"

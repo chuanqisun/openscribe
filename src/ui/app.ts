@@ -38,11 +38,11 @@ const refreshMicsBtn = $<HTMLButtonElement>("refresh-mics-btn");
 const langSelect = $<HTMLSelectElement>("lang-select");
 const secondaryLangSelect = $<HTMLSelectElement>("secondary-lang-select");
 const multilangCheck = $<HTMLInputElement>("multilang-check");
-const speakerModeBtns = Array.from($<HTMLDivElement>("speaker-mode").querySelectorAll<HTMLButtonElement>(".seg-btn"));
-const commitModeBtns = Array.from($<HTMLDivElement>("commit-mode").querySelectorAll<HTMLButtonElement>(".seg-btn"));
 const modSelect = $<HTMLSelectElement>("mod-select");
 const keyInput = $<HTMLInputElement>("key-input");
 const stopKeyInput = $<HTMLInputElement>("stop-key-input");
+const holdThresholdSlider = $<HTMLInputElement>("hold-threshold-slider");
+const holdThresholdValue = $<HTMLSpanElement>("hold-threshold-value");
 const inputSetupStatus = $<HTMLSpanElement>("input-setup-status");
 const inputSetupBtn = $<HTMLButtonElement>("input-setup-btn");
 const osdSetupRow = $<HTMLDivElement>("osd-setup-row");
@@ -51,18 +51,16 @@ const osdSetupBtn = $<HTMLButtonElement>("osd-setup-btn");
 const autostartCheck = $<HTMLInputElement>("autostart-check");
 const setupMsg = $<HTMLParagraphElement>("setup-msg");
 const modelInput = $<HTMLInputElement>("model-input");
-const noVerbatimCheck = $<HTMLInputElement>("noverbatim-check");
 const logList = $<HTMLDivElement>("log-list");
 const appVersion = $<HTMLSpanElement>("app-version");
 const repoLink = $<HTMLAnchorElement>("repo-link");
 
-const DOT_CLASS: Record<DictationState, string> = {
-  idle: "dot idle",
-  ptt_recording: "dot ptt",
-  double_tap_wait: "dot ptt",
-  handsfree_recording: "dot handsfree",
-  committing: "dot committing",
-  paused: "dot paused",
+const DOT_STATE: Record<DictationState, string> = {
+  idle: "idle",
+  ptt_recording: "ptt",
+  handsfree_recording: "handsfree",
+  committing: "committing",
+  paused: "paused",
 };
 
 const SECRET_LABELS: Record<SecretSource, string> = {
@@ -72,6 +70,7 @@ const SECRET_LABELS: Record<SecretSource, string> = {
   none: "",
 };
 
+const LANG_ENTRIES: Array<[string, string]> = SUPPORTED_LANGUAGES.map((l) => [l.code, l.label]);
 const supportsFieldSizing =
   typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
 
@@ -79,14 +78,13 @@ const buffer = new TranscriptBuffer();
 let lastState: StateSnapshot | null = null;
 let currentSetup: SetupStatus | null = null;
 let cachedDevices: AudioDevice[] | null = null;
-let currentSpeakerMode: SpeakerMode = "everyone";
-let currentCommitStrategy: CommitStrategy = "turn_prediction";
 let lastCommittedSeq = 0;
 let wasActive = false;
 let wasReadOnlyMode = false;
 let lastRoSettled = "";
 let lastRoUnsettled = "";
 let lastSecretKey = "";
+let lastInputdKey = "";
 let pttPointerHeld = false;
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 let activeWs: WebSocket | null = null;
@@ -95,19 +93,74 @@ let lastBootErr = "";
 const setText = (node: HTMLElement, v: string) => { if (node.textContent !== v) node.textContent = v; };
 const setClass = (node: HTMLElement, v: string) => { if (node.className !== v) node.className = v; };
 const setRms = (level: number) => { rmsBar.style.width = `${Math.round(level * 100)}%`; };
+const formatHoldThreshold = (ms: number) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`);
+const isNearBottom = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight <= 16;
+const scrollToBottom = (el: HTMLElement) => {
+  if (el.clientHeight > 0 && el.scrollHeight > el.clientHeight) el.scrollTop = el.scrollHeight - el.clientHeight;
+};
 
-function setRadioGroup(btns: HTMLButtonElement[], key: "mode" | "strategy", value: string): void {
+function createSegmented<T extends string>(
+  id: string,
+  initial: T,
+  onSelect: (value: T) => void,
+  onRender?: (value: T) => void,
+) {
+  const btns = Array.from($(id).querySelectorAll<HTMLButtonElement>(".seg-btn"));
+  let current = initial;
+  const set = (value: T) => {
+    current = value;
+    for (const btn of btns) {
+      const selected = btn.dataset.value === value;
+      btn.classList.toggle("active", selected);
+      btn.setAttribute("aria-checked", String(selected));
+    }
+    onRender?.(value);
+  };
   for (const btn of btns) {
-    const selected = btn.dataset[key] === value;
-    btn.classList.toggle("active", selected);
-    btn.setAttribute("aria-checked", String(selected));
+    btn.addEventListener("click", () => {
+      const value = btn.dataset.value as T | undefined;
+      if (!value || value === current) return;
+      set(value);
+      onSelect(value);
+    });
   }
+  return { get: () => current, set };
+}
+
+const speakerControl = createSegmented<SpeakerMode>(
+  "speaker-mode",
+  "only_me",
+  (mode) => {
+    if (lastState) {
+      renderState({
+        ...lastState,
+        speakerMode: mode,
+        ...(mode === "everyone_with_names" ? { lastTranscript: transcriptBox.value } : {}),
+      });
+    }
+    void saveConfigPatch();
+  },
+  (mode) => {
+    const readOnly = mode === "everyone_with_names";
+    transcriptBox.readOnly = readOnly;
+    transcriptWrap.classList.toggle("readonly", readOnly);
+    transcriptBox.title = readOnly ? "Read-only in Everyone + Names mode (speaker names update live)" : "";
+  },
+);
+
+const commitControl = createSegmented<CommitStrategy>("commit-mode", "turn_prediction", () => void saveConfigPatch());
+const fillersControl = createSegmented<"strip" | "verbatim">("fillers-mode", "strip", () => void saveConfigPatch());
+
+function renderHoldThreshold(ms: number): void {
+  holdThresholdSlider.value = String(ms || 500);
+  setText(holdThresholdValue, formatHoldThreshold(Number(holdThresholdSlider.value) || 500));
 }
 
 function renderPttButton(): void {
   const active = pttPointerHeld || lastState?.state === "ptt_recording";
   setText(pttBtn, active ? "Release to end" : "Push to talk");
   setClass(pttBtn, active ? "btn btn-danger" : "btn btn-primary");
+  pttBtn.disabled = !active && (lastState?.state === "committing" || Boolean(lastState?.paused));
 }
 
 function notifyWindowFocus(focused: boolean): void {
@@ -133,22 +186,6 @@ function resizeTranscriptBox(): void {
     transcriptBox.style.height = `${Math.min(160, Math.max(28, transcriptBox.scrollHeight))}px`;
   }
 }
-
-function renderSpeakerMode(mode: SpeakerMode): void {
-  currentSpeakerMode = mode;
-  setRadioGroup(speakerModeBtns, "mode", mode);
-  const readOnly = mode === "everyone_with_names";
-  transcriptBox.readOnly = readOnly;
-  transcriptWrap.classList.toggle("readonly", readOnly);
-  transcriptBox.title = readOnly ? "Read-only in Everyone + Names mode (speaker names update live)" : "";
-}
-
-function renderCommitMode(strategy: CommitStrategy): void {
-  currentCommitStrategy = strategy;
-  setRadioGroup(commitModeBtns, "strategy", strategy);
-}
-
-const LANG_ENTRIES: Array<[string, string]> = SUPPORTED_LANGUAGES.map((l) => [l.code, l.label]);
 
 function fillSelect(
   sel: HTMLSelectElement,
@@ -178,18 +215,18 @@ function populateLanguageSelects(primary: string, secondary: string): void {
 
 function syncDictationControls(opts: DictationOptions): void {
   const normSec = opts.language ? opts.secondaryLanguage : "";
-  if (opts.speakerMode !== currentSpeakerMode) renderSpeakerMode(opts.speakerMode);
-  if (opts.commitStrategy !== currentCommitStrategy) renderCommitMode(opts.commitStrategy);
+  if (opts.speakerMode !== speakerControl.get()) speakerControl.set(opts.speakerMode);
+  if (opts.commitStrategy !== commitControl.get()) commitControl.set(opts.commitStrategy);
+  const fillerVal = opts.noVerbatim ? "strip" : "verbatim";
+  if (fillerVal !== fillersControl.get()) fillersControl.set(fillerVal);
   if (langSelect.options.length === 0 || langSelect.value !== opts.language || secondaryLangSelect.value !== normSec) {
     populateLanguageSelects(opts.language, opts.secondaryLanguage);
   }
   if (multilangCheck.checked !== opts.multilangMode) multilangCheck.checked = opts.multilangMode;
-  if (noVerbatimCheck.checked !== opts.noVerbatim) noVerbatimCheck.checked = opts.noVerbatim;
 }
 
 function renderBackdrop(before: string, unsettled: string, after: string): void {
-  const hasUnsettled = unsettled.length > 0;
-  if (!hasUnsettled) {
+  if (!unsettled) {
     if (transcriptWrap.classList.contains("has-unsettled")) {
       transcriptWrap.classList.remove("has-unsettled");
       transcriptBackdrop.replaceChildren();
@@ -197,29 +234,27 @@ function renderBackdrop(before: string, unsettled: string, after: string): void 
     return;
   }
   transcriptWrap.classList.add("has-unsettled");
-  const frag = document.createDocumentFragment();
-  if (before) frag.append(document.createTextNode(before));
   const span = document.createElement("span");
   span.className = "unsettled";
   span.textContent = unsettled;
-  frag.append(span);
-  if (after) frag.append(document.createTextNode(after));
-  if ((before + unsettled + after).endsWith("\n")) frag.append(document.createTextNode("\u200b"));
-  transcriptBackdrop.replaceChildren(frag);
+  const nodes: Array<string | Node> = [];
+  if (before) nodes.push(before);
+  nodes.push(span);
+  if (after) nodes.push(after);
+  if ((before + unsettled + after).endsWith("\n")) nodes.push("\u200b");
+  transcriptBackdrop.replaceChildren(...nodes);
 }
 
 function renderReadOnlyTranscript(settled: string, unsettled: string): void {
   if (wasReadOnlyMode && settled === lastRoSettled && unsettled === lastRoUnsettled) return;
   lastRoSettled = settled;
   lastRoUnsettled = unsettled;
-  const nearBottom = transcriptBox.scrollHeight - transcriptBox.scrollTop - transcriptBox.clientHeight <= 16;
+  const nearBottom = isNearBottom(transcriptBox);
   const full = settled + unsettled;
   if (transcriptBox.value !== full) transcriptBox.value = full;
   renderBackdrop(settled, unsettled, "");
   resizeTranscriptBox();
-  if (nearBottom && transcriptBox.scrollHeight > transcriptBox.clientHeight) {
-    transcriptBox.scrollTop = transcriptBox.scrollHeight - transcriptBox.clientHeight;
-  }
+  if (nearBottom) scrollToBottom(transcriptBox);
   syncBackdropScroll();
   syncTranscriptControls();
 }
@@ -263,32 +298,38 @@ function showSetupNotice(text: string, isError = false): void {
   setupMsg.hidden = !text;
 }
 
+function renderStatusRow(statusEl: HTMLElement, btn: HTMLButtonElement, text: string, cls: string, installed: boolean): void {
+  setText(statusEl, text);
+  setClass(statusEl, cls);
+  setText(btn, installed ? "Uninstall" : "Install");
+}
+
 function renderSetup(setup: SetupStatus): void {
   currentSetup = setup;
   const { inputAccess: inp, gnomeOsd: osd } = setup;
 
   const partial = `${inp.grabbedCount} active, ${inp.deniedCount} locked`;
-  inputSetupStatus.textContent = inp.installed
-    ? inp.deniedCount === 0 ? `All active (${inp.grabbedCount})` : partial
-    : inp.grabbedCount > 0 ? partial : "Not installed";
-  inputSetupStatus.className =
-    inp.installed && inp.deniedCount === 0 ? "ok" : inp.deniedCount > 0 ? "warn" : "muted";
-  inputSetupBtn.textContent = inp.installed ? "Uninstall" : "Install";
+  const [inpText, inpCls]: [string, string] = inp.installed
+    ? inp.needsRelogin ? ["Re-login required", "warn"]
+    : inp.deniedCount === 0 ? [`All active (${inp.grabbedCount})`, "ok"]
+    : [partial, "warn"]
+    : inp.grabbedCount > 0 ? [partial, inp.deniedCount > 0 ? "warn" : "muted"]
+    : ["Not installed", inp.deniedCount > 0 ? "warn" : "muted"];
+  renderStatusRow(inputSetupStatus, inputSetupBtn, inpText, inpCls, inp.installed);
   inputSetupStatus.title = [
     inp.grabbedNames.length && `Grabbed: ${inp.grabbedNames.join(", ")}`,
     inp.deniedNames.length && `Locked: ${inp.deniedNames.join(", ")}`,
+    inp.needsRelogin && "Log out and back in so keyboard permissions take effect.",
   ].filter(Boolean).join("\n");
 
   osdSetupRow.hidden = !osd.supported;
   if (osd.supported) {
-    const [text, cls] = !osd.installed
+    const [text, cls]: [string, string] = !osd.installed
       ? ["Not installed", "muted"]
       : osd.enabled ? ["Active", "ok"]
-      : osd.needsRelogin ? ["Relogin to activate", "warn"]
+      : osd.needsRelogin ? ["Re-login required", "warn"]
       : ["Installed (disabled)", "warn"];
-    osdSetupStatus.textContent = text;
-    osdSetupStatus.className = cls;
-    osdSetupBtn.textContent = osd.installed ? "Uninstall" : "Install";
+    renderStatusRow(osdSetupStatus, osdSetupBtn, text, cls, osd.installed);
   }
 
   autostartCheck.checked = Boolean(setup.autostart.enabled);
@@ -325,7 +366,9 @@ function renderState(raw: StateBroadcast): void {
     raw.lastTranscript !== undefined
       ? (raw as StateSnapshot)
       : { ...raw, lastTranscript: lastState?.lastTranscript ?? "" };
-  const prevGrabbed = lastState?.inputd.grabbedNames.length;
+  const inputdKey = `${snap.inputd.connected}|${snap.inputd.grabbedNames.length}|${snap.inputd.deniedNames.length}`;
+  const inputdChanged = lastInputdKey !== "" && lastInputdKey !== inputdKey;
+  lastInputdKey = inputdKey;
   lastState = snap;
   syncDictationControls(snap);
   if (snap.activeDeviceId && cachedDevices && micSelect.value !== snap.activeDeviceId) {
@@ -336,7 +379,7 @@ function renderState(raw: StateBroadcast): void {
   }
 
   const active = isActiveDictationState(snap.state);
-  setClass(statusDot, snap.paused ? "dot paused" : DOT_CLASS[snap.state]);
+  setClass(statusDot, `dot ${snap.paused ? "paused" : DOT_STATE[snap.state]}`);
   renderPttButton();
   setText(pauseBtn, snap.paused ? "Resume" : "Pause");
 
@@ -355,7 +398,7 @@ function renderState(raw: StateBroadcast): void {
       : "";
   if (latencyText.title !== nextTitle) latencyText.title = nextTitle;
 
-  if (currentSpeakerMode === "everyone_with_names") {
+  if (speakerControl.get() === "everyone_with_names") {
     lastCommittedSeq = snap.lastCommitted?.seq ?? lastCommittedSeq;
     renderReadOnlyTranscript(snap.lastTranscript || "", active ? snap.interimText || "" : "");
     wasActive = active;
@@ -393,39 +436,36 @@ function renderState(raw: StateBroadcast): void {
   }
 
   renderSecretStatus(snap.secretStatus);
-  if (prevGrabbed !== undefined && prevGrabbed !== snap.inputd.grabbedNames.length) {
-    void api<SetupStatus>("/api/v1/setup").then(renderSetup);
-  }
+  if (inputdChanged) void api<SetupStatus>("/api/v1/setup").then(renderSetup);
 }
 
 function renderConfig(cfg: OpenScribeConfig): void {
   syncDictationControls({
-    speakerMode: cfg.elevenlabs.speakerMode ?? "everyone",
+    speakerMode: cfg.elevenlabs.speakerMode ?? "only_me",
     language: cfg.elevenlabs.language ?? "en",
     secondaryLanguage: cfg.elevenlabs.secondaryLanguage ?? "",
     multilangMode: Boolean(cfg.elevenlabs.multilangMode),
-    commitStrategy: cfg.elevenlabs.handsFreeCommitStrategy || "turn_prediction",
-    noVerbatim: Boolean(cfg.elevenlabs.noVerbatim),
+    commitStrategy: cfg.elevenlabs.commitStrategy || "turn_prediction",
+    noVerbatim: cfg.elevenlabs.noVerbatim ?? true,
   });
   modelInput.value = cfg.elevenlabs.modelId;
   modSelect.value = cfg.hotkey.modifier;
   keyInput.value = cfg.hotkey.key;
   stopKeyInput.value = cfg.hotkey.stopKey;
+  renderHoldThreshold(cfg.hotkey.holdThresholdMs ?? 500);
   const mod = cfg.hotkey.modifier || "super";
-  transcriptBox.placeholder = `Hold ${mod[0]!.toUpperCase()}${mod.slice(1)}+${(cfg.hotkey.key || "v").toUpperCase()} to dictate`;
+  transcriptBox.placeholder = `Press ${mod[0]!.toUpperCase()}${mod.slice(1)}+${(cfg.hotkey.key || "v").toUpperCase()} to dictate (hold for push-to-talk)`;
 }
 
 function appendLog(entry: LogEntry): void {
   const { scrollX, scrollY } = window;
-  const nearBottom = logList.scrollHeight - logList.scrollTop - logList.clientHeight <= 16;
+  const nearBottom = isNearBottom(logList);
   const row = document.createElement("div");
   row.className = `log-item ${entry.level}`;
   row.textContent = `[${new Date(entry.ts).toLocaleTimeString([], { hour12: false })}] ${entry.message}`;
   logList.append(row);
   while (logList.children.length > 40) logList.firstChild?.remove();
-  if (nearBottom && logList.clientHeight > 0 && logList.scrollHeight > logList.clientHeight) {
-    logList.scrollTop = logList.scrollHeight - logList.clientHeight;
-  }
+  if (nearBottom) scrollToBottom(logList);
   if (window.scrollY !== scrollY || window.scrollX !== scrollX) window.scrollTo(scrollX, scrollY);
 }
 
@@ -458,15 +498,15 @@ async function saveConfigPatch(): Promise<void> {
           language: primaryLang,
           secondaryLanguage: secondaryLang,
           multilangMode: multilangCheck.checked,
-          speakerMode: currentSpeakerMode,
-          pttCommitStrategy: currentCommitStrategy,
-          handsFreeCommitStrategy: currentCommitStrategy,
-          noVerbatim: noVerbatimCheck.checked,
+          speakerMode: speakerControl.get(),
+          commitStrategy: commitControl.get(),
+          noVerbatim: fillersControl.get() === "strip",
         },
         hotkey: {
           modifier: modSelect.value,
           key: keyInput.value.trim().toLowerCase() || "v",
           stopKey: stopKeyInput.value.trim().toLowerCase() || "escape",
+          holdThresholdMs: Number(holdThresholdSlider.value) || 500,
         },
       }),
     }),
@@ -534,13 +574,13 @@ copyTextBtn.addEventListener("click", async () => {
 
 clearTextBtn.addEventListener("click", () => {
   buffer.reset("");
-  if (currentSpeakerMode === "everyone_with_names") renderReadOnlyTranscript("", "");
+  if (speakerControl.get() === "everyone_with_names") renderReadOnlyTranscript("", "");
   else renderTranscriptVisual();
   void postAction("clear-transcript");
 });
 
 pttBtn.addEventListener("pointerdown", (ev) => {
-  if (ev.button !== 0) return;
+  if (ev.button !== 0 || pttBtn.disabled) return;
   ev.preventDefault();
   pttPointerHeld = true;
   renderPttButton();
@@ -559,7 +599,7 @@ pttBtn.addEventListener("pointercancel", releasePtt);
 
 handsfreeBtn.addEventListener("click", () => {
   handsfreeBtn.blur();
-  void postAction(lastState?.state === "handsfree_recording" ? "stop" : "handsfree-start");
+  void postAction(lastState?.state === "handsfree_recording" ? "handsfree-stop" : "handsfree-start");
 });
 pauseBtn.addEventListener("click", () => { pauseBtn.blur(); void postAction("toggle-pause"); });
 refreshMicsBtn.addEventListener("click", () => void loadDevices().catch(() => {}));
@@ -582,35 +622,15 @@ autostartCheck.addEventListener("change", async () => {
   }
 });
 
-for (const btn of speakerModeBtns) {
-  btn.addEventListener("click", () => {
-    const mode = btn.dataset.mode as SpeakerMode | undefined;
-    if (!mode || mode === currentSpeakerMode) return;
-    renderSpeakerMode(mode);
-    if (lastState) {
-      renderState({
-        ...lastState,
-        speakerMode: mode,
-        ...(mode === "everyone_with_names" ? { lastTranscript: transcriptBox.value } : {}),
-      });
-    }
-    void saveConfigPatch();
-  });
-}
-for (const btn of commitModeBtns) {
-  btn.addEventListener("click", () => {
-    const strategy = btn.dataset.strategy as CommitStrategy | undefined;
-    if (!strategy || strategy === currentCommitStrategy) return;
-    renderCommitMode(strategy);
-    void saveConfigPatch();
-  });
-}
+holdThresholdSlider.addEventListener("input", () => {
+  setText(holdThresholdValue, formatHoldThreshold(Number(holdThresholdSlider.value) || 500));
+});
 
 langSelect.addEventListener("change", () => {
   populateLanguageSelects(langSelect.value, secondaryLangSelect.value);
   void saveConfigPatch();
 });
-for (const input of [micSelect, secondaryLangSelect, multilangCheck, modSelect, keyInput, stopKeyInput, modelInput, noVerbatimCheck]) {
+for (const input of [micSelect, secondaryLangSelect, multilangCheck, modSelect, keyInput, stopKeyInput, holdThresholdSlider, modelInput]) {
   input.addEventListener("change", () => void saveConfigPatch());
 }
 
