@@ -1,3 +1,7 @@
+## v1.2.2
+
+- Fixed: performance issue with transcript rendering
+
 ## v1.2.1
 
 - Fixed: task bar icon not rendering
