@@ -1,4 +1,5 @@
 import {
+  SUPPORTED_LANGUAGES,
   isActiveDictationState,
   type AudioDevice,
   type CommitStrategy,
@@ -7,6 +8,7 @@ import {
   type OpenScribeConfig,
   type SecretSource,
   type SetupStatus,
+  type SpeakerMode,
   type StateSnapshot,
 } from "../core/types.ts";
 import { TranscriptBuffer } from "./transcript-buffer.ts";
@@ -32,7 +34,12 @@ const clearKeyBtn = $<HTMLButtonElement>("clear-key-btn");
 const micSelect = $<HTMLSelectElement>("mic-select");
 const refreshMicsBtn = $<HTMLButtonElement>("refresh-mics-btn");
 const langSelect = $<HTMLSelectElement>("lang-select");
-const speakerLockCheck = $<HTMLInputElement>("speaker-lock-check");
+const secondaryLangSelect = $<HTMLSelectElement>("secondary-lang-select");
+const multilangCheck = $<HTMLInputElement>("multilang-check");
+const speakerModeGroup = $<HTMLDivElement>("speaker-mode");
+const speakerModeBtns = Array.from(speakerModeGroup.querySelectorAll<HTMLButtonElement>(".seg-btn"));
+const commitModeGroup = $<HTMLDivElement>("commit-mode");
+const commitModeBtns = Array.from(commitModeGroup.querySelectorAll<HTMLButtonElement>(".seg-btn"));
 const modSelect = $<HTMLSelectElement>("mod-select");
 const keyInput = $<HTMLInputElement>("key-input");
 const stopKeyInput = $<HTMLInputElement>("stop-key-input");
@@ -43,7 +50,6 @@ const osdSetupStatus = $<HTMLSpanElement>("osd-setup-status");
 const osdSetupBtn = $<HTMLButtonElement>("osd-setup-btn");
 const autostartCheck = $<HTMLInputElement>("autostart-check");
 const setupMsg = $<HTMLParagraphElement>("setup-msg");
-const commitSelect = $<HTMLSelectElement>("commit-select");
 const modelInput = $<HTMLInputElement>("model-input");
 const noVerbatimCheck = $<HTMLInputElement>("noverbatim-check");
 const logList = $<HTMLDivElement>("log-list");
@@ -75,8 +81,11 @@ const buffer = new TranscriptBuffer();
 let currentConfig: OpenScribeConfig | null = null;
 let lastState: StateSnapshot | null = null;
 let currentSetup: SetupStatus | null = null;
+let currentSpeakerMode: SpeakerMode = "everyone";
+let currentCommitStrategy: CommitStrategy = "turn_prediction";
 let lastCommittedSeq = 0;
 let wasActive = false;
+let wasReadOnlyMode = false;
 let pttPointerHeld = false;
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 let activeWs: WebSocket | null = null;
@@ -117,17 +126,67 @@ function syncTranscriptControls(): void {
   clearTextBtn.disabled = empty;
 }
 
-function renderTranscriptVisual(nextSel?: { start: number; end: number }): void {
-  const isFocused = document.activeElement === transcriptBox;
-  if (transcriptBox.value !== buffer.text) {
-    transcriptBox.value = buffer.text;
-    if (isFocused && nextSel) transcriptBox.setSelectionRange(nextSel.start, nextSel.end);
+function resizeTranscriptBox(): void {
+  if (!supportsFieldSizing) {
+    transcriptBox.style.height = "auto";
+    transcriptBox.style.height = `${Math.min(160, Math.max(28, transcriptBox.scrollHeight))}px`;
   }
+}
 
-  const hasUnsettled = buffer.hasUnsettled;
+function renderSpeakerMode(mode: SpeakerMode): void {
+  currentSpeakerMode = mode;
+  for (const btn of speakerModeBtns) {
+    const selected = btn.dataset.mode === mode;
+    btn.classList.toggle("active", selected);
+    btn.setAttribute("aria-checked", String(selected));
+  }
+  const readOnly = mode === "everyone_with_names";
+  transcriptBox.readOnly = readOnly;
+  transcriptWrap.classList.toggle("readonly", readOnly);
+  transcriptBox.title = readOnly
+    ? "Read-only in Everyone + Names mode (speaker names update live)"
+    : "";
+}
+
+function renderCommitMode(strategy: CommitStrategy): void {
+  currentCommitStrategy = strategy;
+  for (const btn of commitModeBtns) {
+    const selected = btn.dataset.strategy === strategy;
+    btn.classList.toggle("active", selected);
+    btn.setAttribute("aria-checked", String(selected));
+  }
+}
+
+function populateLanguageSelects(primary: string, secondary: string): void {
+  langSelect.replaceChildren(new Option("Auto-detect", ""));
+  for (const l of SUPPORTED_LANGUAGES) langSelect.append(new Option(l.label, l.code));
+  if (primary && !SUPPORTED_LANGUAGES.some((l) => l.code === primary)) {
+    langSelect.append(new Option(primary, primary));
+  }
+  langSelect.value = primary;
+
+  const hasPrimary = Boolean(primary);
+  const effectiveSecondary = hasPrimary && secondary !== primary ? secondary : "";
+  secondaryLangSelect.replaceChildren(
+    new Option(hasPrimary ? "Secondary: None" : "Secondary: Auto", ""),
+  );
+  for (const l of SUPPORTED_LANGUAGES) {
+    if (l.code !== primary) secondaryLangSelect.append(new Option(`+ ${l.label}`, l.code));
+  }
+  if (
+    effectiveSecondary &&
+    !SUPPORTED_LANGUAGES.some((l) => l.code === effectiveSecondary)
+  ) {
+    secondaryLangSelect.append(new Option(`+ ${effectiveSecondary}`, effectiveSecondary));
+  }
+  secondaryLangSelect.disabled = !hasPrimary;
+  secondaryLangSelect.value = effectiveSecondary;
+}
+
+function renderBackdrop(before: string, unsettled: string, after: string): void {
+  const hasUnsettled = unsettled.length > 0;
   transcriptWrap.classList.toggle("has-unsettled", hasUnsettled);
   if (hasUnsettled) {
-    const { before, unsettled, after } = buffer.getParts();
     const frag = document.createDocumentFragment();
     if (before) frag.append(document.createTextNode(before));
     const span = document.createElement("span");
@@ -135,16 +194,42 @@ function renderTranscriptVisual(nextSel?: { start: number; end: number }): void 
     span.textContent = unsettled;
     frag.append(span);
     if (after) frag.append(document.createTextNode(after));
-    if (buffer.text.endsWith("\n")) frag.append(document.createTextNode("\u200b"));
+    if ((before + unsettled + after).endsWith("\n")) frag.append(document.createTextNode("\u200b"));
     transcriptBackdrop.replaceChildren(frag);
   } else {
     transcriptBackdrop.replaceChildren();
   }
+}
 
-  if (!supportsFieldSizing) {
-    transcriptBox.style.height = "auto";
-    transcriptBox.style.height = `${Math.min(160, Math.max(28, transcriptBox.scrollHeight))}px`;
+function renderReadOnlyTranscript(settled: string, unsettled: string): void {
+  const nearBottom =
+    transcriptBox.scrollHeight - transcriptBox.scrollTop - transcriptBox.clientHeight <= 16;
+  const full = settled + unsettled;
+  if (transcriptBox.value !== full) transcriptBox.value = full;
+  renderBackdrop(settled, unsettled, "");
+  resizeTranscriptBox();
+  if (nearBottom && transcriptBox.scrollHeight > transcriptBox.clientHeight) {
+    transcriptBox.scrollTop = transcriptBox.scrollHeight - transcriptBox.clientHeight;
   }
+  syncBackdropScroll();
+  syncTranscriptControls();
+}
+
+function renderTranscriptVisual(nextSel?: { start: number; end: number }): void {
+  const isFocused = document.activeElement === transcriptBox;
+  if (transcriptBox.value !== buffer.text) {
+    transcriptBox.value = buffer.text;
+    if (isFocused && nextSel) transcriptBox.setSelectionRange(nextSel.start, nextSel.end);
+  }
+
+  if (buffer.hasUnsettled) {
+    const { before, unsettled, after } = buffer.getParts();
+    renderBackdrop(before, unsettled, after);
+  } else {
+    renderBackdrop("", "", "");
+  }
+
+  resizeTranscriptBox();
   syncBackdropScroll();
   syncTranscriptControls();
 }
@@ -241,6 +326,38 @@ function renderState(snap: StateSnapshot): void {
   const prevGrabbed = lastState?.inputd.grabbedNames.length;
   lastState = snap;
 
+  if (snap.speakerMode && snap.speakerMode !== currentSpeakerMode) {
+    renderSpeakerMode(snap.speakerMode);
+    if (currentConfig) currentConfig.elevenlabs.speakerMode = snap.speakerMode;
+  }
+  if (snap.commitStrategy && snap.commitStrategy !== currentCommitStrategy) {
+    renderCommitMode(snap.commitStrategy);
+    if (currentConfig) {
+      currentConfig.elevenlabs.pttCommitStrategy = snap.commitStrategy;
+      currentConfig.elevenlabs.handsFreeCommitStrategy = snap.commitStrategy;
+    }
+  }
+  if (
+    typeof snap.language === "string" &&
+    typeof snap.secondaryLanguage === "string" &&
+    (langSelect.value !== snap.language ||
+      secondaryLangSelect.value !== (snap.language ? snap.secondaryLanguage : ""))
+  ) {
+    populateLanguageSelects(snap.language, snap.secondaryLanguage);
+    if (currentConfig) {
+      currentConfig.elevenlabs.language = snap.language;
+      currentConfig.elevenlabs.secondaryLanguage = snap.secondaryLanguage;
+    }
+  }
+  if (typeof snap.multilangMode === "boolean" && multilangCheck.checked !== snap.multilangMode) {
+    multilangCheck.checked = snap.multilangMode;
+    if (currentConfig) currentConfig.elevenlabs.multilangMode = snap.multilangMode;
+  }
+  if (typeof snap.noVerbatim === "boolean" && noVerbatimCheck.checked !== snap.noVerbatim) {
+    noVerbatimCheck.checked = snap.noVerbatim;
+    if (currentConfig) currentConfig.elevenlabs.noVerbatim = snap.noVerbatim;
+  }
+
   const active = isActiveDictationState(snap.state);
   setClass(statusDot, snap.paused ? "dot paused" : DOT_CLASS[snap.state]);
   renderPttButton();
@@ -266,33 +383,47 @@ function renderState(snap: StateSnapshot): void {
       : "";
   if (latencyText.title !== nextTitle) latencyText.title = nextTitle;
 
-  const isFocused = document.activeElement === transcriptBox;
-  let sel = isFocused
-    ? { start: transcriptBox.selectionStart, end: transcriptBox.selectionEnd }
-    : undefined;
-  let changed = false;
+  const readOnlyMode = currentSpeakerMode === "everyone_with_names";
+  if (readOnlyMode) {
+    lastCommittedSeq = snap.lastCommitted?.seq ?? lastCommittedSeq;
+    renderReadOnlyTranscript(snap.lastTranscript || "", active ? snap.interimText || "" : "");
+    wasActive = active;
+    wasReadOnlyMode = true;
+  } else {
+    if (wasReadOnlyMode) {
+      buffer.reset(transcriptBox.value);
+      lastCommittedSeq = snap.lastCommitted?.seq ?? lastCommittedSeq;
+      wasReadOnlyMode = false;
+    }
 
-  if (active && !wasActive) {
-    buffer.anchorAt(isFocused ? transcriptBox.selectionStart : buffer.text.length);
-  }
-  if (snap.lastCommitted && snap.lastCommitted.seq > lastCommittedSeq) {
-    lastCommittedSeq = snap.lastCommitted.seq;
-    sel = buffer.commitSegment(snap.lastCommitted.text, sel);
-    changed = true;
-  }
-  if (active) {
-    const prevText = buffer.text;
-    const prevEnd = buffer.unsettledEnd;
-    sel = buffer.setUnsettled(snap.interimText, sel);
-    if (buffer.text !== prevText || buffer.unsettledEnd !== prevEnd) changed = true;
-  } else if (wasActive || buffer.hasUnsettled) {
-    sel = buffer.clearUnsettled(sel);
-    changed = true;
-  }
+    const isFocused = document.activeElement === transcriptBox;
+    let sel = isFocused
+      ? { start: transcriptBox.selectionStart, end: transcriptBox.selectionEnd }
+      : undefined;
+    let changed = false;
 
-  wasActive = active;
-  if (changed) renderTranscriptVisual(sel);
-  else syncTranscriptControls();
+    if (active && !wasActive) {
+      buffer.anchorAt(isFocused ? transcriptBox.selectionStart : buffer.text.length);
+    }
+    if (snap.lastCommitted && snap.lastCommitted.seq > lastCommittedSeq) {
+      lastCommittedSeq = snap.lastCommitted.seq;
+      sel = buffer.commitSegment(snap.lastCommitted.text, sel);
+      changed = true;
+    }
+    if (active) {
+      const prevText = buffer.text;
+      const prevEnd = buffer.unsettledEnd;
+      sel = buffer.setUnsettled(snap.interimText, sel);
+      if (buffer.text !== prevText || buffer.unsettledEnd !== prevEnd) changed = true;
+    } else if (wasActive || buffer.hasUnsettled) {
+      sel = buffer.clearUnsettled(sel);
+      changed = true;
+    }
+
+    wasActive = active;
+    if (changed) renderTranscriptVisual(sel);
+    else syncTranscriptControls();
+  }
 
   renderSecretStatus(snap.secretStatus);
 
@@ -303,13 +434,10 @@ function renderState(snap: StateSnapshot): void {
 
 function renderConfig(cfg: OpenScribeConfig): void {
   currentConfig = cfg;
-  const langVal = cfg.elevenlabs.language ?? "en";
-  if (![...langSelect.options].some((o) => o.value === langVal)) {
-    langSelect.append(new Option(langVal, langVal));
-  }
-  langSelect.value = langVal;
-  speakerLockCheck.checked = Boolean(cfg.elevenlabs.speakerLock);
-  commitSelect.value = cfg.elevenlabs.handsFreeCommitStrategy || "turn_prediction";
+  populateLanguageSelects(cfg.elevenlabs.language ?? "en", cfg.elevenlabs.secondaryLanguage ?? "");
+  multilangCheck.checked = Boolean(cfg.elevenlabs.multilangMode);
+  renderSpeakerMode(cfg.elevenlabs.speakerMode ?? "everyone");
+  renderCommitMode(cfg.elevenlabs.handsFreeCommitStrategy || "turn_prediction");
   modelInput.value = cfg.elevenlabs.modelId;
   noVerbatimCheck.checked = cfg.elevenlabs.noVerbatim;
   modSelect.value = cfg.hotkey.modifier;
@@ -342,7 +470,8 @@ async function loadDevices(): Promise<void> {
 }
 
 async function saveConfigPatch(): Promise<void> {
-  const commitMode = commitSelect.value as CommitStrategy;
+  const primaryLang = langSelect.value;
+  const secondaryLang = primaryLang && secondaryLangSelect.value !== primaryLang ? secondaryLangSelect.value : "";
   renderConfig(
     await api<OpenScribeConfig>("/api/v1/config", {
       method: "PATCH",
@@ -350,10 +479,12 @@ async function saveConfigPatch(): Promise<void> {
         audio: { deviceId: micSelect.value },
         elevenlabs: {
           modelId: modelInput.value.trim() || "scribe_v3_live",
-          language: langSelect.value,
-          speakerLock: speakerLockCheck.checked,
-          pttCommitStrategy: commitMode,
-          handsFreeCommitStrategy: commitMode,
+          language: primaryLang,
+          secondaryLanguage: secondaryLang,
+          multilangMode: multilangCheck.checked,
+          speakerMode: currentSpeakerMode,
+          pttCommitStrategy: currentCommitStrategy,
+          handsFreeCommitStrategy: currentCommitStrategy,
           noVerbatim: noVerbatimCheck.checked,
         },
         hotkey: {
@@ -394,6 +525,10 @@ async function runSetupAction(
 }
 
 transcriptBox.addEventListener("beforeinput", (ev) => {
+  if (transcriptBox.readOnly) {
+    ev.preventDefault();
+    return;
+  }
   if (
     buffer.isEditBlocked(
       transcriptBox.selectionStart,
@@ -405,6 +540,7 @@ transcriptBox.addEventListener("beforeinput", (ev) => {
   }
 });
 transcriptBox.addEventListener("input", () => {
+  if (transcriptBox.readOnly) return;
   buffer.applyUserEdit(transcriptBox.value, transcriptBox.selectionStart);
   renderTranscriptVisual();
 });
@@ -440,7 +576,8 @@ copyTextBtn.addEventListener("click", async () => {
 
 clearTextBtn.addEventListener("click", () => {
   buffer.reset("");
-  renderTranscriptVisual();
+  if (currentSpeakerMode === "everyone_with_names") renderReadOnlyTranscript("", "");
+  else renderTranscriptVisual();
   void postAction("clear-transcript");
 });
 
@@ -495,14 +632,37 @@ autostartCheck.addEventListener("change", async () => {
   }
 });
 
+for (const btn of speakerModeBtns) {
+  btn.addEventListener("click", () => {
+    const mode = btn.dataset.mode as SpeakerMode | undefined;
+    if (!mode || mode === currentSpeakerMode) return;
+    renderSpeakerMode(mode);
+    if (lastState) renderState({ ...lastState, speakerMode: mode });
+    void saveConfigPatch();
+  });
+}
+
+for (const btn of commitModeBtns) {
+  btn.addEventListener("click", () => {
+    const strategy = btn.dataset.strategy as CommitStrategy | undefined;
+    if (!strategy || strategy === currentCommitStrategy) return;
+    renderCommitMode(strategy);
+    void saveConfigPatch();
+  });
+}
+
+langSelect.addEventListener("change", () => {
+  populateLanguageSelects(langSelect.value, secondaryLangSelect.value);
+  void saveConfigPatch();
+});
+
 for (const input of [
   micSelect,
-  langSelect,
-  speakerLockCheck,
+  secondaryLangSelect,
+  multilangCheck,
   modSelect,
   keyInput,
   stopKeyInput,
-  commitSelect,
   modelInput,
   noVerbatimCheck,
 ]) {

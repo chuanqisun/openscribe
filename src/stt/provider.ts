@@ -83,6 +83,7 @@ export interface TranscribeStreamOptions {
   onState?: (state: string) => void;
   onPartial?: (partialText: string, unsettledOnly?: string) => void;
   onCommittedSegment?: (segmentText: string) => void;
+  onTranscriptUpdate?: (fullTranscript: string) => void;
   onMetrics?: (metrics: Partial<DictationMetrics>) => void;
 }
 

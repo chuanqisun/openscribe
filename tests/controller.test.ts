@@ -461,4 +461,126 @@ describe("OpenScribeController live segment flushing", () => {
       await $`rm -rf ${tmpHome}`.nothrow().quiet();
     }
   });
+
+  test("Everyone + Names mode updates speakerMode, applies retroactive transcript rewrites, and injects prefixed speaker turns", async () => {
+    const tmpCfg = `/tmp/openscribe-cfg-${Date.now()}`;
+    const prevXdg = Bun.env.XDG_CONFIG_HOME;
+    Bun.env.XDG_CONFIG_HOME = tmpCfg;
+    const typedCalls: string[] = [];
+
+    const mockAudio: AudioBackend = {
+      name: "pipewire",
+      async isAvailable() { return true; },
+      async listDevices() { return []; },
+      startCapture(opts) {
+        const timer = setInterval(() => opts.onChunk(new Uint8Array(640), 0.2), 15);
+        return {
+          async stop() { clearInterval(timer); },
+          abort() { clearInterval(timer); },
+        };
+      },
+    };
+
+    const mockInput: InputBackend = {
+      isConnected: () => true,
+      getStatus: () => ({ connected: true, grabbedNames: ["Test Kbd"], deniedNames: [] }),
+      start() {},
+      stop() {},
+      updateBinding() {},
+      setGrabEscape() {},
+      rescan() {},
+      async typeText(text) {
+        typedCalls.push(text);
+        return { injected: true, method: "uinput" };
+      },
+    };
+
+    let streamNum = 0;
+    const mockStt: SttProvider = {
+      id: "mock-diarize",
+      async transcribeStream(opts) {
+        streamNum++;
+        if (streamNum === 1) {
+          opts.onPartial?.("Speaker 1: Hi", "Speaker 1: Hi");
+          opts.onCommittedSegment?.("Speaker 1: Hi, I'm Dana.");
+          opts.onTranscriptUpdate?.("Speaker 1: Hi, I'm Dana.");
+          await Bun.sleep(15);
+          // Retroactive speaker name update!
+          opts.onTranscriptUpdate?.("Dana: Hi, I'm Dana.");
+          // Simulate Hands-Free stream refresh while still listening
+          return {
+            text: "Dana: Hi, I'm Dana.",
+            segments: ["Speaker 1: Hi, I'm Dana."],
+            connectMs: 10,
+            flushToCommitMs: 10,
+            bytesTransmitted: 640,
+            chunksSent: 1,
+          };
+        }
+        // Second stream after refresh
+        opts.onCommittedSegment?.("Speaker 2: Hey Dana!");
+        opts.onTranscriptUpdate?.("Speaker 2: Hey Dana!");
+        const reader = opts.audioStream.getReader();
+        try { while (!(await reader.read()).done) {} } finally { reader.releaseLock(); }
+        return {
+          text: "Speaker 2: Hey Dana!",
+          segments: ["Speaker 2: Hey Dana!"],
+          connectMs: 10,
+          flushToCommitMs: 10,
+          bytesTransmitted: 640,
+          chunksSent: 1,
+        };
+      },
+    };
+
+    const controller = new OpenScribeController({
+      config: { ...DEFAULT_CONFIG, audio: { ...DEFAULT_CONFIG.audio, trailingTailMs: 0 } },
+      audioBackend: mockAudio,
+      sttProvider: mockStt,
+      secretStore: new SecretStore({
+        env: { ELEVENLABS_API_KEY: "xi_test_key" },
+        dotfilePath: joinPath(tmpCfg, "secrets.json"),
+      }),
+      inputBackend: mockInput,
+    });
+
+    try {
+      await controller.init();
+      expect(controller.getSnapshot().speakerMode).toBe("everyone");
+
+      await controller.setSpeakerMode("everyone_with_names");
+      expect(controller.getSnapshot().speakerMode).toBe("everyone_with_names");
+
+      await controller.updateDictationOptions({
+        language: "en",
+        secondaryLanguage: "zh",
+        multilangMode: true,
+        commitStrategy: "vad",
+        noVerbatim: true,
+      });
+      const updatedSnap = controller.getSnapshot();
+      expect(updatedSnap.language).toBe("en");
+      expect(updatedSnap.secondaryLanguage).toBe("zh");
+      expect(updatedSnap.multilangMode).toBe(true);
+      expect(updatedSnap.commitStrategy).toBe("vad");
+      expect(updatedSnap.noVerbatim).toBe(true);
+
+      controller.dispatch({ type: "handsfree_start" });
+      await Bun.sleep(60);
+      // Both streams' transcripts preserved + first stream retroactively renamed!
+      expect(controller.getSnapshot().lastTranscript).toBe("Dana: Hi, I'm Dana.\nSpeaker 2: Hey Dana!");
+      // Forward-only uinput got prefixed first line + newline-prefixed post-reconnect speaker!
+      expect(typedCalls).toEqual(["Speaker 1: Hi, I'm Dana.", "\nSpeaker 2: Hey Dana!"]);
+
+      controller.dispatch({ type: "stop_key" });
+      await Bun.sleep(40);
+      expect(controller.getSnapshot().state).toBe("idle");
+      expect(controller.getSnapshot().lastTranscript).toBe("Dana: Hi, I'm Dana.\nSpeaker 2: Hey Dana!");
+    } finally {
+      controller.shutdown();
+      if (prevXdg === undefined) delete Bun.env.XDG_CONFIG_HOME;
+      else Bun.env.XDG_CONFIG_HOME = prevXdg;
+      await $`rm -rf ${tmpCfg}`.nothrow().quiet();
+    }
+  });
 });

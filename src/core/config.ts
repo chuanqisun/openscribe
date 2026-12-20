@@ -1,6 +1,17 @@
 import { joinPath, writePrivateFile } from "./paths.ts";
 import { getConfigHome } from "./runtime.ts";
-import type { OpenScribeConfig } from "./types.ts";
+import type { CommitStrategy, ElevenLabsConfig, OpenScribeConfig, SpeakerMode } from "./types.ts";
+
+const VALID_SPEAKER_MODES = new Set<SpeakerMode>(["only_me", "everyone", "everyone_with_names"]);
+const VALID_COMMIT_STRATEGIES = new Set<CommitStrategy>(["manual", "turn_prediction", "vad"]);
+
+export function isSpeakerMode(value: unknown): value is SpeakerMode {
+  return typeof value === "string" && VALID_SPEAKER_MODES.has(value as SpeakerMode);
+}
+
+export function isCommitStrategy(value: unknown): value is CommitStrategy {
+  return typeof value === "string" && VALID_COMMIT_STRATEGIES.has(value as CommitStrategy);
+}
 
 export function getConfigDir(): string {
   return joinPath(getConfigHome(), "openscribe");
@@ -39,7 +50,9 @@ export const DEFAULT_CONFIG: OpenScribeConfig = {
     pttCommitStrategy: "turn_prediction",
     handsFreeCommitStrategy: "turn_prediction",
     language: "en",
-    speakerLock: false,
+    secondaryLanguage: "",
+    multilangMode: false,
+    speakerMode: "everyone",
     noVerbatim: false,
     keyterms: [],
   },
@@ -56,10 +69,41 @@ export const DEFAULT_CONFIG: OpenScribeConfig = {
 };
 
 export function mergeConfig(base: OpenScribeConfig, patch: Partial<OpenScribeConfig>): OpenScribeConfig {
+  const rawEl = (patch.elevenlabs ?? {}) as Partial<ElevenLabsConfig> & { speakerLock?: boolean };
+  const mergedEl: ElevenLabsConfig & { speakerLock?: boolean } = {
+    ...base.elevenlabs,
+    ...rawEl,
+  };
+  // Migrate legacy `speakerLock` boolean from older config.json files cleanly.
+  if (!isSpeakerMode(rawEl.speakerMode) && typeof rawEl.speakerLock === "boolean") {
+    mergedEl.speakerMode = rawEl.speakerLock ? "only_me" : "everyone";
+  } else if (!isSpeakerMode(mergedEl.speakerMode)) {
+    mergedEl.speakerMode = base.elevenlabs.speakerMode;
+  }
+  delete mergedEl.speakerLock;
+
+  // Normalize language / secondaryLanguage (supporting legacy comma-separated `language: "en, es"`).
+  const rawLangs = (mergedEl.language ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  mergedEl.language = rawLangs[0] ?? "";
+  let secondary = (mergedEl.secondaryLanguage ?? "").trim();
+  if (!secondary && rawLangs.length > 1) secondary = rawLangs.slice(1).join(", ");
+  const secondaryList = secondary
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s && s !== mergedEl.language);
+  mergedEl.secondaryLanguage = mergedEl.language ? [...new Set(secondaryList)].join(", ") : "";
+  mergedEl.multilangMode = Boolean(mergedEl.multilangMode);
+  if (!isCommitStrategy(mergedEl.pttCommitStrategy)) {
+    mergedEl.pttCommitStrategy = base.elevenlabs.pttCommitStrategy;
+  }
+  if (!isCommitStrategy(mergedEl.handsFreeCommitStrategy)) {
+    mergedEl.handsFreeCommitStrategy = base.elevenlabs.handsFreeCommitStrategy;
+  }
+
   return {
     hotkey: { ...base.hotkey, ...(patch.hotkey ?? {}) },
     audio: { ...base.audio, ...(patch.audio ?? {}) },
-    elevenlabs: { ...base.elevenlabs, ...(patch.elevenlabs ?? {}) },
+    elevenlabs: mergedEl,
     input: { ...base.input, ...(patch.input ?? {}) },
     ui: { ...base.ui, ...(patch.ui ?? {}) },
   };

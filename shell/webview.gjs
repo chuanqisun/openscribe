@@ -55,7 +55,7 @@ if (WebKit6) {
       title: "OpenScribe",
       icon_name: "openscribe",
       default_width: 390,
-      default_height: 440,
+      default_height: 540,
     });
     const toolbar = new Adw.ToolbarView();
     toolbar.add_top_bar(new Adw.HeaderBar());
@@ -87,7 +87,7 @@ if (WebKit6) {
       title: "OpenScribe",
       icon_name: "openscribe",
       default_width: 390,
-      default_height: 440,
+      default_height: 540,
     });
     win.set_titlebar(new Gtk.HeaderBar({ title: "OpenScribe", show_close_button: true }));
     const webview = new WebKit2.WebView();

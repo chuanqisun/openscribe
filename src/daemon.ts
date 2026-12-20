@@ -13,8 +13,14 @@ import {
 } from "./core/runtime.ts";
 import { SecretStore } from "./core/secrets.ts";
 import { resolveAppVersion } from "./core/setup.ts";
-import { isActiveDictationState } from "./core/types.ts";
+import {
+  SUPPORTED_LANGUAGES,
+  isActiveDictationState,
+  type CommitStrategy,
+  type SpeakerMode,
+} from "./core/types.ts";
 import { runCtl } from "./ctl.ts";
+import { IbusTextInjector } from "./input/ibus-injector.ts";
 import { InputdClient, resolveInputdSocketPath } from "./input/inputd-client.ts";
 import { ElevenLabsScribeProvider } from "./stt/elevenlabs.ts";
 
@@ -132,8 +138,15 @@ async function startTrayHelper(
     stderr: "inherit",
   });
 
+  const writeTray = (obj: Record<string, unknown>) => {
+    if (!trayProc || trayProc.exitCode !== null) return;
+    try { (trayProc.stdin as { write(data: string): void } | undefined)?.write(JSON.stringify(obj) + "\n"); } catch {}
+  };
+
+  writeTray({ type: "init", languages: SUPPORTED_LANGUAGES });
+
   let lastPayload = "";
-  const unsub = controller.subscribe((snap) => {
+  const pushTrayState = (snap: ReturnType<OpenScribeController["getSnapshot"]>) => {
     if (!trayProc || trayProc.exitCode !== null) return;
     const label =
       controller.getConfig().ui.showTrayLabel && isActiveDictationState(snap.state)
@@ -145,24 +158,42 @@ async function startTrayHelper(
       paused: snap.paused,
       error: Boolean(snap.lastError),
       label,
+      speakerMode: snap.speakerMode,
+      language: snap.language,
+      secondaryLanguage: snap.secondaryLanguage,
+      multilangMode: snap.multilangMode,
+      commitStrategy: snap.commitStrategy,
+      noVerbatim: snap.noVerbatim,
     });
     if (payload === lastPayload) return;
     lastPayload = payload;
     try { (trayProc.stdin as { write(data: string): void } | undefined)?.write(payload + "\n"); } catch {}
-  });
+  };
+  const unsub = controller.subscribe(pushTrayState);
+  pushTrayState(controller.getSnapshot());
 
   const stdout = trayProc.stdout;
   if (stdout && typeof stdout !== "number") {
-    const handlers: Record<string, (token?: string) => void> = {
-      "open-ui": (tok) => actions.openUi(tok),
+    type DictationPatch = {
+      speakerMode?: SpeakerMode;
+      language?: string;
+      secondaryLanguage?: string;
+      multilangMode?: boolean;
+      commitStrategy?: CommitStrategy;
+      noVerbatim?: boolean;
+    };
+    type TrayMsg = { action?: string; activationToken?: string; patch?: DictationPatch };
+    const handlers: Record<string, (msg: TrayMsg) => void> = {
+      "open-ui": (m) => actions.openUi(m.activationToken),
       "toggle-pause": () => controller.dispatch({ type: "toggle_pause" }),
       "handsfree-toggle": () => controller.dispatch({ type: "handsfree_toggle" }),
+      "update-dictation": (m) => { if (m.patch) void controller.updateDictationOptions(m.patch); },
       quit: () => actions.quit(),
     };
     const parser = createLineParser((line) => {
       try {
-        const msg = JSON.parse(line) as { action?: string; activationToken?: string };
-        if (msg.action) handlers[msg.action]?.(msg.activationToken);
+        const msg = JSON.parse(line) as TrayMsg;
+        if (msg.action) handlers[msg.action]?.(msg);
       } catch {}
     });
 
@@ -235,6 +266,7 @@ export async function runDaemonCli(argv = Bun.argv.slice(2)): Promise<void> {
     socketPath,
     onConnectionChange: () => controller?.notifyInputdConnectionChange(),
   });
+  const textInjector = new IbusTextInjector({ fallback: inputBackend });
 
   controller = new OpenScribeController({
     config,
@@ -242,6 +274,7 @@ export async function runDaemonCli(argv = Bun.argv.slice(2)): Promise<void> {
     sttProvider,
     secretStore,
     inputBackend,
+    textInjector,
     onConfigUpdated: (updated) => sttProvider.updateConfig(updated.elevenlabs),
   });
   await controller.init();

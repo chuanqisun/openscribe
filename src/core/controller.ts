@@ -1,21 +1,23 @@
 import type { AudioBackend, AudioCaptureSession } from "../audio/backend.ts";
-import { mergeConfig, saveConfig } from "./config.ts";
+import { isCommitStrategy, isSpeakerMode, mergeConfig, saveConfig } from "./config.ts";
 import { needsLeadingSpace } from "./format.ts";
 import type { SecretStore } from "./secrets.ts";
 import { DictationStateMachine } from "./state-machine.ts";
 import type {
   AudioDevice,
+  CommitStrategy,
   CommittedSegmentEvent,
   DictationMetrics,
   HotkeyInputEvent,
   LogEntry,
   OpenScribeConfig,
   SecretStatus,
+  SpeakerMode,
   StateMachineEffect,
   StateSnapshot,
   TriggerMode,
 } from "./types.ts";
-import type { InputBackend } from "../input/backend.ts";
+import type { InputBackend, TextInjector } from "../input/backend.ts";
 import { createPushStream, type PushStreamHandle, type SttProvider } from "../stt/provider.ts";
 
 interface ActiveSession {
@@ -38,6 +40,7 @@ export interface ControllerDeps {
   sttProvider: SttProvider;
   secretStore: SecretStore;
   inputBackend: InputBackend;
+  textInjector?: TextInjector;
   onConfigUpdated?: (config: OpenScribeConfig) => void;
 }
 
@@ -63,6 +66,7 @@ export class OpenScribeController {
   private readonly sttProvider: SttProvider;
   private readonly secretStore: SecretStore;
   private readonly inputBackend: InputBackend;
+  private readonly textInjector: TextInjector;
   private readonly onConfigUpdated?: (config: OpenScribeConfig) => void;
 
   private activeSession: ActiveSession | null = null;
@@ -95,6 +99,10 @@ export class OpenScribeController {
     this.sttProvider = deps.sttProvider;
     this.secretStore = deps.secretStore;
     this.inputBackend = deps.inputBackend;
+    this.textInjector = deps.textInjector ?? {
+      name: "uinput",
+      injectText: (text, delayMs) => deps.inputBackend.typeText(text, delayMs),
+    };
     this.onConfigUpdated = deps.onConfigUpdated;
     this.sm = new DictationStateMachine(this.config.hotkey);
   }
@@ -102,9 +110,10 @@ export class OpenScribeController {
   async init(): Promise<void> {
     this.secretStatus = await this.secretStore.getStatus();
     this.inputBackend.start((ev) => this.dispatch(ev));
+    this.textInjector.start?.();
     this.log(
       "info",
-      `Initialized (audio=${this.audioBackend?.name ?? "none"}, key=${this.secretStatus.source})`,
+      `Initialized (audio=${this.audioBackend?.name ?? "none"}, text=${this.textInjector.name}, key=${this.secretStatus.source})`,
     );
     this.emitSnapshot();
   }
@@ -112,6 +121,7 @@ export class OpenScribeController {
   shutdown(): void {
     this.clearDoubleTapTimer();
     if (this.activeSession) this.abortActiveSession("shutdown");
+    this.textInjector.stop?.();
     this.inputBackend.stop();
   }
 
@@ -128,6 +138,34 @@ export class OpenScribeController {
     this.log("info", "Configuration saved.");
     this.emitSnapshot();
     return this.getConfig();
+  }
+
+  async updateDictationOptions(patch: {
+    speakerMode?: SpeakerMode;
+    language?: string;
+    secondaryLanguage?: string;
+    multilangMode?: boolean;
+    commitStrategy?: CommitStrategy;
+    noVerbatim?: boolean;
+  }): Promise<OpenScribeConfig> {
+    const next = { ...this.config.elevenlabs };
+    if (isSpeakerMode(patch.speakerMode)) next.speakerMode = patch.speakerMode;
+    if (typeof patch.language === "string") next.language = patch.language.trim();
+    if (typeof patch.secondaryLanguage === "string") next.secondaryLanguage = patch.secondaryLanguage.trim();
+    if (typeof patch.multilangMode === "boolean") next.multilangMode = patch.multilangMode;
+    if (isCommitStrategy(patch.commitStrategy)) {
+      next.pttCommitStrategy = patch.commitStrategy;
+      next.handsFreeCommitStrategy = patch.commitStrategy;
+    }
+    if (typeof patch.noVerbatim === "boolean") next.noVerbatim = patch.noVerbatim;
+    return this.updateConfig({ elevenlabs: next });
+  }
+
+  async setSpeakerMode(mode: SpeakerMode): Promise<OpenScribeConfig> {
+    if (!isSpeakerMode(mode) || mode === this.config.elevenlabs.speakerMode) {
+      return this.getConfig();
+    }
+    return this.updateDictationOptions({ speakerMode: mode });
   }
 
   async listDevices(): Promise<AudioDevice[]> {
@@ -172,6 +210,12 @@ export class OpenScribeController {
       secretStatus: this.secretStatus,
       metrics: { ...this.metrics },
       activeDeviceId: this.config.audio.deviceId,
+      speakerMode: this.config.elevenlabs.speakerMode,
+      language: this.config.elevenlabs.language,
+      secondaryLanguage: this.config.elevenlabs.secondaryLanguage,
+      multilangMode: this.config.elevenlabs.multilangMode,
+      commitStrategy: this.config.elevenlabs.handsFreeCommitStrategy || "turn_prediction",
+      noVerbatim: this.config.elevenlabs.noVerbatim,
     };
   }
 
@@ -331,9 +375,30 @@ export class OpenScribeController {
       flushedSegments: 0,
     };
     this.activeSession = session;
+    void this.textInjector.onSessionStart?.();
     this.log("info", `Started ${mode} capture (device=${this.config.audio.deviceId}); buffering audio...`);
 
+    const namedDiarize = this.config.elevenlabs.speakerMode === "everyone_with_names";
+    let priorTranscriptText = namedDiarize ? this.lastTranscript : "";
+    let didReconnectInSession = false;
+    let streamFlushedSegments = 0;
+
     const enqueueFlush = (segment: string) => {
+      if (namedDiarize) {
+        if (!segment.trim()) return;
+        const out =
+          didReconnectInSession && streamFlushedSegments === 0 && !segment.startsWith("\n")
+            ? `\n${segment}`
+            : segment;
+        session.flushedSegments++;
+        streamFlushedSegments++;
+        this.interimText = "";
+        this.lastCommitted = { seq: ++this.committedSeq, text: segment.trim() };
+        session.typingQueue = session.typingQueue.then(() => this.injectText(out));
+        this.emitSnapshot();
+        return;
+      }
+
       const cleaned = segment.trim();
       if (!cleaned) return;
       const out =
@@ -341,6 +406,7 @@ export class OpenScribeController {
           ? ` ${cleaned}`
           : cleaned;
       session.flushedSegments++;
+      streamFlushedSegments++;
       this.interimText = "";
       this.lastCommitted = { seq: ++this.committedSeq, text: cleaned };
       this.lastTranscript =
@@ -365,6 +431,7 @@ export class OpenScribeController {
             session.mode === "handsfree"
               ? this.config.elevenlabs.handsFreeCommitStrategy
               : this.config.elevenlabs.pttCommitStrategy;
+          streamFlushedSegments = 0;
 
           try {
             lastResult = await this.sttProvider.transcribeStream({
@@ -376,7 +443,9 @@ export class OpenScribeController {
               signal: abortController.signal,
               onPartial: (_joined, unsettledOnly) => {
                 if (this.activeSession?.id !== sessionId) return;
-                const current = (unsettledOnly ?? "").trim();
+                const current = namedDiarize
+                  ? (unsettledOnly ?? "").trimEnd()
+                  : (unsettledOnly ?? "").trim();
                 if (current === this.interimText) return;
                 this.interimText = current;
                 this.emitSnapshot();
@@ -386,6 +455,15 @@ export class OpenScribeController {
                 reconnectAttempts = 0;
                 enqueueFlush(segment);
               },
+              onTranscriptUpdate: (fullText) => {
+                if (!namedDiarize || this.activeSession?.id !== sessionId || abortController.signal.aborted) return;
+                const combined = priorTranscriptText
+                  ? (fullText ? `${priorTranscriptText}\n${fullText}` : priorTranscriptText)
+                  : fullText;
+                if (combined === this.lastTranscript) return;
+                this.lastTranscript = combined;
+                this.emitSnapshot();
+              },
               onMetrics: (m) => {
                 if (this.activeSession?.id !== sessionId) return;
                 Object.assign(this.metrics, m);
@@ -394,6 +472,10 @@ export class OpenScribeController {
 
             if (session.mode === "handsfree" && !session.committing && !abortController.signal.aborted) {
               reconnectAttempts = 0;
+              if (namedDiarize && this.lastTranscript) {
+                priorTranscriptText = this.lastTranscript;
+                didReconnectInSession = true;
+              }
               this.log("info", "Hands-Free stream refreshed; continuing to listen until Escape.");
               continue;
             }
@@ -408,6 +490,10 @@ export class OpenScribeController {
               reconnectAttempts < 5
             ) {
               reconnectAttempts++;
+              if (namedDiarize && this.lastTranscript) {
+                priorTranscriptText = this.lastTranscript;
+                didReconnectInSession = true;
+              }
               this.log("warn", `Hands-Free stream interrupted (${errMsg}); reconnecting (${reconnectAttempts}/5)...`);
               await Bun.sleep(250 * reconnectAttempts);
               continue;
@@ -434,6 +520,12 @@ export class OpenScribeController {
         const finalText = lastResult.text.trim();
         if (finalText && session.flushedSegments === 0) {
           enqueueFlush(finalText);
+          if (namedDiarize) {
+            this.lastTranscript = priorTranscriptText
+              ? `${priorTranscriptText}\n${finalText}`
+              : finalText;
+            this.emitSnapshot();
+          }
         }
 
         if (session.flushedSegments > 0 && this.config.input.appendTrailingSpace) {
@@ -457,6 +549,7 @@ export class OpenScribeController {
           this.activeSession = null;
           this.interimText = "";
           this.setRms(0);
+          void this.textInjector.onSessionEnd?.();
           this.applyEffects(this.sm.onSessionFinished());
           this.emitSnapshot();
         }
@@ -487,6 +580,7 @@ export class OpenScribeController {
     session.abortController.abort(new Error(reason));
     session.capture.abort();
     session.pushStream.abort(new Error(reason));
+    void this.textInjector.onSessionEnd?.();
     this.interimText = "";
     this.setRms(0);
     this.log("info", `Session aborted (${reason}).`);
@@ -495,7 +589,7 @@ export class OpenScribeController {
 
   private async injectText(text: string): Promise<void> {
     if (this.uiWindowFocused) return;
-    const res = await this.inputBackend.typeText(text, this.config.input.typeDelayMs);
+    const res = await this.textInjector.injectText(text, this.config.input.typeDelayMs);
     if (!res.injected) {
       this.log("warn", `Transcript ready but not injected (${res.method}): "${text.slice(0, 60)}"`);
     }

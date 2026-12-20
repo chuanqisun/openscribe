@@ -21,6 +21,34 @@ export type AudioBackendName = "pipewire" | "pulseaudio" | "alsa";
 
 export type CommitStrategy = "manual" | "turn_prediction" | "vad";
 
+export type SpeakerMode = "only_me" | "everyone" | "everyone_with_names";
+
+export interface LanguageOption {
+  code: string;
+  label: string;
+}
+
+/** Single source of truth for language selectors across Mini UI and System Tray. */
+export const SUPPORTED_LANGUAGES: readonly LanguageOption[] = [
+  { code: "en", label: "English (en)" },
+  { code: "zh", label: "Chinese (zh)" },
+  { code: "es", label: "Spanish (es)" },
+  { code: "fr", label: "French (fr)" },
+  { code: "de", label: "German (de)" },
+  { code: "ja", label: "Japanese (ja)" },
+  { code: "ko", label: "Korean (ko)" },
+  { code: "pt", label: "Portuguese (pt)" },
+  { code: "it", label: "Italian (it)" },
+  { code: "nl", label: "Dutch (nl)" },
+  { code: "pl", label: "Polish (pl)" },
+  { code: "ru", label: "Russian (ru)" },
+  { code: "ar", label: "Arabic (ar)" },
+  { code: "hi", label: "Hindi (hi)" },
+  { code: "sv", label: "Swedish (sv)" },
+  { code: "tr", label: "Turkish (tr)" },
+  { code: "vi", label: "Vietnamese (vi)" },
+];
+
 export type SecretSource = "env" | "keyring" | "dotfile" | "none";
 
 export interface AudioDevice {
@@ -70,7 +98,9 @@ export interface ElevenLabsConfig {
   pttCommitStrategy: CommitStrategy;
   handsFreeCommitStrategy: CommitStrategy;
   language: string;
-  speakerLock: boolean;
+  secondaryLanguage: string;
+  multilangMode: boolean;
+  speakerMode: SpeakerMode;
   noVerbatim: boolean;
   keyterms: string[];
 }
@@ -173,6 +203,12 @@ export interface StateSnapshot {
   secretStatus: SecretStatus;
   metrics: DictationMetrics;
   activeDeviceId: string;
+  speakerMode: SpeakerMode;
+  language: string;
+  secondaryLanguage: string;
+  multilangMode: boolean;
+  commitStrategy: CommitStrategy;
+  noVerbatim: boolean;
 }
 
 /** Semantic events sent from any hotkey backend (openscribe-inputd, portal, CLI, UI). */

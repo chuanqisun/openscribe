@@ -36,8 +36,8 @@ curl -fsSL https://raw.githubusercontent.com/chuanqisun/openscribe/master/script
 
 1. Open **OpenScribe** from your app menu (or run `openscribe --open-ui`).
 2. Enter your **ElevenLabs API key** and click **Save** (stored in your OS keyring, or via `ELEVENLABS_API_KEY`).
-3. Pick your **Mic**, **Language**, and optional **Speaker Lock** (first speaker only).
-4. Optional toggles in the window: **Keyboards** (global hotkeys across all keyboards, no relogin), **GNOME OSD** (floating live preview pill), and **Autostart**.
+3. Configure **Dictation** options in the window or system tray menu: **Speakers** (`Only me`, `Everyone`, `Everyone + Names`), **Language** (primary, optional secondary, and mid-sentence switching), **Flush Mode**, and **Strip Fillers**.
+4. In **Setup**, choose your **Mic**, **Shortcut**, and optional toggles (**Keyboards** for global hotkeys across all keyboards with no relogin, **GNOME OSD** floating live preview pill, and **Autostart**).
 
 ### Controls
 

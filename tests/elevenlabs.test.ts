@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_CONFIG } from "../src/core/config.ts";
+import { DEFAULT_CONFIG, mergeConfig } from "../src/core/config.ts";
 import {
+  DiarizedTranscriptState,
   ElevenLabsScribeProvider,
+  extractSpeakerRuns,
   extractSpeakerText,
   findFirstSpeakerId,
+  formatSpeakerLabel,
 } from "../src/stt/elevenlabs.ts";
 import { createPushStream } from "../src/stt/provider.ts";
 
@@ -145,7 +148,7 @@ describe("ElevenLabsScribeProvider (scribe_v3_live protocol)", () => {
     expect(extractSpeakerText([{ text: "other", type: "word", speaker_id: "speaker_1" }], first)).toBe("");
   });
 
-  test("Speaker Lock enables diarize=true, tracks speakers_merged, and emits only the first speaker", async () => {
+  test("Only me mode enables diarize=true, tracks speakers_merged, and emits only the first speaker", async () => {
     let observedQuery = null as URLSearchParams | null;
     let frameCount = 0;
 
@@ -249,7 +252,7 @@ describe("ElevenLabsScribeProvider (scribe_v3_live protocol)", () => {
         {
           ...DEFAULT_CONFIG.elevenlabs,
           language: "en",
-          speakerLock: true,
+          speakerMode: "only_me",
         },
         { wsBaseUrlOverride: `ws://127.0.0.1:${mockServer.port}/v1/speech-to-text/realtime` },
       );
@@ -271,9 +274,264 @@ describe("ElevenLabsScribeProvider (scribe_v3_live protocol)", () => {
 
       const res = await promise;
       expect(observedQuery?.get("diarize")).toBe("true");
+      expect(observedQuery?.get("infer_speaker_names")).toBeNull();
       expect(observedQuery?.get("language_code")).toBe("en");
       expect(flushed).toEqual(["First speaker", "keeps talking."]);
       expect(res.text).toBe("First speaker keeps talking.");
+    } finally {
+      mockServer.stop(true);
+    }
+  });
+
+  test("DiarizedTranscriptState handles speaker changes, chained merges, speaker_names rewrites, and live partials", () => {
+    expect(formatSpeakerLabel("speaker_0", {})).toBe("Speaker 1");
+    expect(formatSpeakerLabel("speaker_0", { speaker_0: "Dana Kim" })).toBe("Dana Kim");
+    expect(formatSpeakerLabel(null, {})).toBe("Speaker");
+
+    const runs = extractSpeakerRuns([
+      { text: "(laughter)", type: "audio_event", speaker_id: "speaker_0" },
+      { text: "Hi", type: "word", speaker_id: "speaker_0" },
+      { text: " ", type: "spacing", speaker_id: "speaker_0" },
+      { text: "Bob.", type: "word", speaker_id: "speaker_0" },
+      { text: " ", type: "spacing", speaker_id: "speaker_1" },
+      { text: "Hey", type: "word", speaker_id: "speaker_1" },
+      { text: " ", type: "spacing", speaker_id: "speaker_1" },
+      { text: "Dana!", type: "word", speaker_id: "speaker_1" },
+    ]);
+    expect(runs).toEqual([
+      { speakerId: "speaker_0", text: "Hi Bob." },
+      { speakerId: "speaker_1", text: "Hey Dana!" },
+    ]);
+
+    const state = new DiarizedTranscriptState();
+    const c1 = state.addCommitted([
+      { text: "Hi,", type: "word", speaker_id: "speaker_0" },
+      { text: " ", type: "spacing", speaker_id: "speaker_0" },
+      { text: "I'm", type: "word", speaker_id: "speaker_0" },
+      { text: " ", type: "spacing", speaker_id: "speaker_0" },
+      { text: "Dana.", type: "word", speaker_id: "speaker_0" },
+    ]);
+    expect(c1.delta).toBe("Speaker 1: Hi, I'm Dana.");
+    expect(c1.fullText).toBe("Speaker 1: Hi, I'm Dana.");
+
+    // Same speaker continuing partial stays inline without duplicating prefix
+    const pSame = state.setPartial([
+      { text: "Welcome", type: "word", speaker_id: "speaker_0" },
+      { text: " ", type: "spacing", speaker_id: "speaker_0" },
+      { text: "back", type: "word", speaker_id: null },
+    ]);
+    expect(pSame.unsettledSuffix).toBe(" Welcome back");
+
+    // Different speaker partial starts on a new prefixed line
+    const pDiff = state.setPartial([{ text: "Thanks!", type: "word", speaker_id: "speaker_2" }]);
+    expect(pDiff.unsettledSuffix).toBe("\nSpeaker 3: Thanks!");
+
+    // Commit speaker_2, then speaker_1 (mis-clustered speaker_0), then chained merge speaker_1 -> speaker_0
+    const c2 = state.addCommitted([{ text: "Let's", type: "word", speaker_id: "speaker_1" }]);
+    expect(c2.delta).toBe("\nSpeaker 2: Let's");
+    const m1 = state.mergeSpeaker("speaker_1", "speaker_0");
+    expect(m1.changed).toBe(true);
+    // Adjacent runs from speaker_0 collapse seamlessly into one turn!
+    expect(m1.fullText).toBe("Speaker 1: Hi, I'm Dana. Let's");
+
+    const c3 = state.addCommitted([{ text: "begin.", type: "word", speaker_id: "speaker_0" }]);
+    expect(c3.delta).toBe(" begin.");
+
+    const c4 = state.addCommitted([{ text: "Sounds good.", type: "word", speaker_id: "speaker_2" }]);
+    expect(c4.delta).toBe("\nSpeaker 3: Sounds good.");
+
+    // Retroactive inferred speaker names rewrite earlier lines cleanly
+    const renamed = state.setSpeakerNames({ speaker_0: "Dana Kim", speaker_2: "Alex" });
+    expect(renamed.fullText).toBe("Dana Kim: Hi, I'm Dana. Let's begin.\nAlex: Sounds good.");
+
+    // Legacy config migration & normalization checks
+    const migrated = mergeConfig(DEFAULT_CONFIG, {
+      elevenlabs: {
+        speakerLock: true,
+        language: "en, zh",
+      } as unknown as typeof DEFAULT_CONFIG.elevenlabs,
+    });
+    expect(migrated.elevenlabs.speakerMode).toBe("only_me");
+    expect(migrated.elevenlabs.language).toBe("en");
+    expect(migrated.elevenlabs.secondaryLanguage).toBe("zh");
+
+    // Duplicate secondary language matching primary is stripped; Auto-detect clears secondary
+    const deduped = mergeConfig(DEFAULT_CONFIG, {
+      elevenlabs: { ...DEFAULT_CONFIG.elevenlabs, language: "es", secondaryLanguage: "es" },
+    });
+    expect(deduped.elevenlabs.secondaryLanguage).toBe("");
+    const autoCleared = mergeConfig(DEFAULT_CONFIG, {
+      elevenlabs: { ...DEFAULT_CONFIG.elevenlabs, language: "", secondaryLanguage: "fr" },
+    });
+    expect(autoCleared.elevenlabs.secondaryLanguage).toBe("");
+  });
+
+  test("sends secondary_languages and multilang_mode=true on scribe_v3_live (and omits multilang_mode on older models)", async () => {
+    const queries: URLSearchParams[] = [];
+    const mockServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        queries.push(new URL(req.url).searchParams);
+        return srv.upgrade(req) ? undefined : new Response("err", { status: 400 });
+      },
+      websocket: {
+        open(ws) { ws.send(JSON.stringify({ message_type: "session_started" })); },
+        message(ws, raw) {
+          if ((JSON.parse(String(raw)) as { commit: boolean }).commit) {
+            ws.send(JSON.stringify({ message_type: "committed_transcript", text: "Hello 世界" }));
+          }
+        },
+      },
+    });
+
+    try {
+      for (const modelId of ["scribe_v3_live", "scribe_v2_realtime"]) {
+        const push = createPushStream();
+        const provider = new ElevenLabsScribeProvider(
+          {
+            ...DEFAULT_CONFIG.elevenlabs,
+            modelId,
+            language: "en",
+            secondaryLanguage: "zh",
+            multilangMode: true,
+          },
+          { wsBaseUrlOverride: `ws://127.0.0.1:${mockServer.port}/realtime` },
+        );
+        push.push(new Uint8Array([1, 2, 3, 4]));
+        push.close();
+        await provider.transcribeStream({
+          apiKey: "xi_test_key",
+          audioStream: push.stream,
+          sampleRate: 16000,
+          commitStrategy: "manual",
+        });
+      }
+
+      expect(queries[0]?.get("language_code")).toBe("en");
+      expect(queries[0]?.getAll("secondary_languages")).toEqual(["zh"]);
+      expect(queries[0]?.get("multilang_mode")).toBe("true");
+      expect(queries[1]?.get("multilang_mode")).toBeNull();
+    } finally {
+      mockServer.stop(true);
+    }
+  });
+
+  test("Everyone + Names enables diarize=true & infer_speaker_names=true, prefixes speaker switches, and rewrites retroactively", async () => {
+    let observedQuery = null as URLSearchParams | null;
+    let frameCount = 0;
+
+    const mockServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        observedQuery = new URL(req.url).searchParams;
+        if (srv.upgrade(req)) return undefined;
+        return new Response("upgrade failed", { status: 400 });
+      },
+      websocket: {
+        open(ws) {
+          ws.send(JSON.stringify({ message_type: "session_started", session_id: "sess_named" }));
+        },
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as { commit: boolean };
+          frameCount++;
+          if (frameCount === 1) {
+            ws.send(JSON.stringify({
+              message_type: "partial_transcript",
+              text: "Hi I'm Dana",
+              words: [
+                { text: "Hi", type: "word", speaker_id: "speaker_0" },
+                { text: " ", type: "spacing", speaker_id: "speaker_0" },
+                { text: "I'm", type: "word", speaker_id: "speaker_0" },
+                { text: " ", type: "spacing", speaker_id: "speaker_0" },
+                { text: "Dana", type: "word", speaker_id: "speaker_0" },
+              ],
+            }));
+            ws.send(JSON.stringify({ message_type: "committed_transcript", segment_index: 0, text: "Hi I'm Dana." }));
+            ws.send(JSON.stringify({
+              message_type: "diarized_transcript",
+              segment_index: 0,
+              text: "Hi I'm Dana.",
+              words: [
+                { text: "Hi", type: "word", speaker_id: "speaker_0" },
+                { text: " ", type: "spacing", speaker_id: "speaker_0" },
+                { text: "I'm", type: "word", speaker_id: "speaker_0" },
+                { text: " ", type: "spacing", speaker_id: "speaker_0" },
+                { text: "Dana.", type: "word", speaker_id: "speaker_0" },
+              ],
+            }));
+            ws.send(JSON.stringify({
+              message_type: "speaker_names",
+              speaker_names: { speaker_0: "Dana" },
+            }));
+          } else if (msg.commit) {
+            ws.send(JSON.stringify({ message_type: "committed_transcript", segment_index: 1, text: "Nice to meet you. Hey Dana, I'm Alex." }));
+            ws.send(JSON.stringify({
+              message_type: "diarized_transcript",
+              segment_index: 1,
+              text: "Nice to meet you. Hey Dana, I'm Alex.",
+              words: [
+                { text: "Nice", type: "word", speaker_id: "speaker_0" },
+                { text: " ", type: "spacing", speaker_id: "speaker_0" },
+                { text: "to", type: "word", speaker_id: "speaker_0" },
+                { text: " ", type: "spacing", speaker_id: "speaker_0" },
+                { text: "meet", type: "word", speaker_id: "speaker_0" },
+                { text: " ", type: "spacing", speaker_id: "speaker_0" },
+                { text: "you.", type: "word", speaker_id: "speaker_0" },
+                { text: " ", type: "spacing", speaker_id: "speaker_1" },
+                { text: "Hey", type: "word", speaker_id: "speaker_1" },
+                { text: " ", type: "spacing", speaker_id: "speaker_1" },
+                { text: "Dana,", type: "word", speaker_id: "speaker_1" },
+                { text: " ", type: "spacing", speaker_id: "speaker_1" },
+                { text: "I'm", type: "word", speaker_id: "speaker_1" },
+                { text: " ", type: "spacing", speaker_id: "speaker_1" },
+                { text: "Alex.", type: "word", speaker_id: "speaker_1" },
+              ],
+            }));
+          }
+        },
+      },
+    });
+
+    try {
+      const push = createPushStream();
+      const deltas: string[] = [];
+      const rewrites: string[] = [];
+      const provider = new ElevenLabsScribeProvider(
+        {
+          ...DEFAULT_CONFIG.elevenlabs,
+          language: "en",
+          speakerMode: "everyone_with_names",
+        },
+        { wsBaseUrlOverride: `ws://127.0.0.1:${mockServer.port}/v1/speech-to-text/realtime` },
+      );
+
+      const promise = provider.transcribeStream({
+        apiKey: "xi_test_key",
+        audioStream: push.stream,
+        sampleRate: 16000,
+        commitStrategy: "turn_prediction",
+        onCommittedSegment: (delta) => deltas.push(delta),
+        onTranscriptUpdate: (full) => rewrites.push(full),
+      });
+
+      push.push(new Uint8Array([1, 2]));
+      push.push(new Uint8Array([3, 4]));
+      await Bun.sleep(30);
+      push.close();
+
+      const res = await promise;
+      expect(observedQuery?.get("diarize")).toBe("true");
+      expect(observedQuery?.get("infer_speaker_names")).toBe("true");
+      expect(deltas).toEqual([
+        "Speaker 1: Hi I'm Dana.",
+        " Nice to meet you.\nSpeaker 2: Hey Dana, I'm Alex.",
+      ]);
+      // Transcript rewrote retroactively from Speaker 1 -> Dana when speaker_names arrived!
+      expect(rewrites).toContain("Speaker 1: Hi I'm Dana.");
+      expect(rewrites).toContain("Dana: Hi I'm Dana.");
+      expect(res.text).toBe("Dana: Hi I'm Dana. Nice to meet you.\nSpeaker 2: Hey Dana, I'm Alex.");
     } finally {
       mockServer.stop(true);
     }

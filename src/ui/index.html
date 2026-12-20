@@ -41,7 +41,57 @@
         </div>
       </section>
 
-      <section class="group form">
+      <section class="group form" aria-label="Dictation settings">
+        <div class="section-title">Dictation</div>
+
+        <div class="row">
+          <span class="field-label">Speakers</span>
+          <div id="speaker-mode" class="segmented" role="radiogroup" aria-label="Speaker mode">
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-mode="only_me">Only me</button>
+            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-mode="everyone">Everyone</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-mode="everyone_with_names">Everyone + Names</button>
+          </div>
+        </div>
+
+        <div class="row row-top">
+          <label class="field-label" for="lang-select">Language</label>
+          <div class="lang-stack">
+            <div class="lang-grid">
+              <select id="lang-select" aria-label="Primary language" title="Primary language"></select>
+              <select id="secondary-lang-select" aria-label="Secondary language" title="Optional secondary language"></select>
+            </div>
+            <label
+              class="check check-compact"
+              for="multilang-check"
+              title="Follow mid-sentence language switches on Scribe v3 Live (multilang_mode)"
+            >
+              <input id="multilang-check" type="checkbox" />
+              <span>Mid-sentence switching</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="row">
+          <span class="field-label">Flush Mode</span>
+          <div id="commit-mode" class="segmented" role="radiogroup" aria-label="Flush mode">
+            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-strategy="turn_prediction" title="Commit automatically when turn ends (live)">Turn Prediction</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-strategy="vad" title="Commit automatically on silence (live)">VAD</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-strategy="manual" title="Commit only when dictation stops">Manual</button>
+          </div>
+        </div>
+
+        <div class="row">
+          <span class="field-label">Fillers</span>
+          <label class="check" for="noverbatim-check" title="Remove filler words and disfluencies (no_verbatim)">
+            <input id="noverbatim-check" type="checkbox" />
+            <span>Strip filler words</span>
+          </label>
+        </div>
+      </section>
+
+      <section class="group form" aria-label="Setup">
+        <div class="section-title">Setup</div>
+
         <div class="row">
           <label class="field-label" for="api-key-input">API Key</label>
           <div class="inline">
@@ -70,38 +120,6 @@
         </div>
 
         <div class="row">
-          <label class="field-label" for="lang-select">Language</label>
-          <select id="lang-select">
-            <option value="en">English (en)</option>
-            <option value="">Auto-detect</option>
-            <option value="zh">Chinese (zh)</option>
-            <option value="es">Spanish (es)</option>
-            <option value="fr">French (fr)</option>
-            <option value="de">German (de)</option>
-            <option value="ja">Japanese (ja)</option>
-            <option value="ko">Korean (ko)</option>
-            <option value="pt">Portuguese (pt)</option>
-            <option value="it">Italian (it)</option>
-            <option value="nl">Dutch (nl)</option>
-            <option value="pl">Polish (pl)</option>
-            <option value="ru">Russian (ru)</option>
-            <option value="ar">Arabic (ar)</option>
-            <option value="hi">Hindi (hi)</option>
-            <option value="sv">Swedish (sv)</option>
-            <option value="tr">Turkish (tr)</option>
-            <option value="vi">Vietnamese (vi)</option>
-          </select>
-        </div>
-
-        <div class="row">
-          <span class="field-label">Speaker Lock</span>
-          <label class="check" for="speaker-lock-check">
-            <input id="speaker-lock-check" type="checkbox" />
-            <span>First speaker only</span>
-          </label>
-        </div>
-
-        <div class="row">
           <span class="field-label">Shortcut</span>
           <div class="shortcut-grid">
             <select id="mod-select" aria-label="Modifier">
@@ -114,9 +132,7 @@
             <input id="stop-key-input" type="text" maxlength="12" value="escape" aria-label="Stop key" title="Hands-free stop key" />
           </div>
         </div>
-      </section>
 
-      <section class="group form">
         <div class="row">
           <span class="field-label">Keyboards</span>
           <div class="setup-control">
@@ -148,23 +164,8 @@
         <summary>Advanced</summary>
         <div class="form advanced-body">
           <div class="row">
-            <label class="field-label" for="commit-select">Flush Mode</label>
-            <select id="commit-select">
-              <option value="turn_prediction">Turn Prediction (live)</option>
-              <option value="vad">VAD Silence (live)</option>
-              <option value="manual">Manual (on stop)</option>
-            </select>
-          </div>
-          <div class="row">
             <label class="field-label" for="model-input">Model</label>
             <input id="model-input" type="text" value="scribe_v3_live" />
-          </div>
-          <div class="row">
-            <span class="field-label">Clean Text</span>
-            <label class="check" for="noverbatim-check">
-              <input id="noverbatim-check" type="checkbox" />
-              <span>Strip fillers (no_verbatim)</span>
-            </label>
           </div>
           <div id="log-list" class="logs" aria-label="Activity log"></div>
         </div>

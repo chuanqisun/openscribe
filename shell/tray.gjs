@@ -1,7 +1,8 @@
 #!/usr/bin/env gjs -m
 /**
  * OpenScribe pure-D-Bus System Tray helper (Zero GTK3, Zero deprecated libayatana).
- * Exports `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` over Session D-Bus.
+ * Exports `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` (with nested submenus)
+ * over Session D-Bus.
  */
 import Gio from "gi://Gio";
 import GioUnix from "gi://GioUnix";
@@ -14,8 +15,25 @@ const decoder = new TextDecoder();
 const V_TRUE = new GLib.Variant("b", true);
 const V_FALSE = new GLib.Variant("b", false);
 const V_SEP = new GLib.Variant("s", "separator");
+const V_SUBMENU = new GLib.Variant("s", "submenu");
+const V_RADIO = new GLib.Variant("s", "radio");
+const V_CHECK = new GLib.Variant("s", "checkmark");
+const V_ON = new GLib.Variant("i", 1);
+const V_OFF = new GLib.Variant("i", 0);
 const V_EMPTY = new GLib.Variant("s", "");
-const ROOT_PROPS = { "children-display": new GLib.Variant("s", "submenu") };
+const ROOT_PROPS = { "children-display": V_SUBMENU };
+
+const SPEAKER_MODES = [
+  { id: 11, mode: "only_me", label: "Only me" },
+  { id: 12, mode: "everyone", label: "Everyone" },
+  { id: 13, mode: "everyone_with_names", label: "Everyone + Names" },
+];
+
+const FLUSH_MODES = [
+  { id: 31, strategy: "turn_prediction", label: "Turn Prediction (live)", short: "Turn Prediction" },
+  { id: 32, strategy: "vad", label: "VAD Silence (live)", short: "VAD Silence" },
+  { id: 33, strategy: "manual", label: "Manual (on stop)", short: "Manual" },
+];
 
 function emit(obj) {
   print(JSON.stringify(obj));
@@ -113,44 +131,208 @@ let currentIcon = "openscribe-idle";
 let currentLabel = "";
 let currentPaused = false;
 let currentHandsFree = false;
+let currentSpeakerMode = "everyone";
+let currentLanguage = "en";
+let currentSecondaryLanguage = "";
+let currentMultilangMode = false;
+let currentCommitStrategy = "turn_prediction";
+let currentNoVerbatim = false;
+let supportedLanguages = [{ code: "en", label: "English (en)" }];
+
 let menuRevision = 1;
 let lastActivationToken = "";
-let menuItems = [];
+let menuRoot = { id: 0, props: ROOT_PROPS, children: [] };
+let menuById = new Map();
+
+function langLabel(code, emptyLabel) {
+  if (!code) return emptyLabel;
+  return supportedLanguages.find((l) => l.code === code)?.label ?? code;
+}
+
+function languageSummary() {
+  const base = currentLanguage
+    ? currentSecondaryLanguage
+      ? `${currentLanguage.toUpperCase()} + ${currentSecondaryLanguage.toUpperCase()}`
+      : currentLanguage.toUpperCase()
+    : "Auto";
+  return currentMultilangMode ? `${base} · Multi` : base;
+}
+
+function sepItem(id) {
+  return { id, props: { type: V_SEP, visible: V_TRUE }, children: [] };
+}
+
+function actionItem(id, label, onClick, enabled = true) {
+  return {
+    id,
+    onClick,
+    props: {
+      label: new GLib.Variant("s", label),
+      enabled: enabled ? V_TRUE : V_FALSE,
+      visible: V_TRUE,
+    },
+    children: [],
+  };
+}
+
+function toggleItem(id, label, isRadio, checked, onClick, enabled = true) {
+  return {
+    id,
+    onClick,
+    props: {
+      label: new GLib.Variant("s", label),
+      "toggle-type": isRadio ? V_RADIO : V_CHECK,
+      "toggle-state": checked ? V_ON : V_OFF,
+      enabled: enabled ? V_TRUE : V_FALSE,
+      visible: V_TRUE,
+    },
+    children: [],
+  };
+}
+
+function submenuItem(id, label, children, enabled = true) {
+  return {
+    id,
+    props: {
+      label: new GLib.Variant("s", label),
+      "children-display": V_SUBMENU,
+      enabled: enabled ? V_TRUE : V_FALSE,
+      visible: V_TRUE,
+    },
+    children,
+  };
+}
+
+function emitDictationPatch(patch) {
+  emit({ action: "update-dictation", patch });
+}
+
+function indexTree(node) {
+  menuById.set(node.id, node);
+  for (const child of node.children) indexTree(child);
+}
 
 function rebuildMenuItems() {
-  menuItems = [
-    {
-      id: 1,
-      action: "open-ui",
-      props: { label: new GLib.Variant("s", "Open OpenScribe…"), enabled: V_TRUE, visible: V_TRUE },
-    },
-    {
-      id: 2,
-      action: "handsfree-toggle",
-      props: {
-        label: new GLib.Variant("s", currentHandsFree ? "Stop Listening (Esc)" : "Start Hands-Free Listening"),
-        enabled: currentPaused ? V_FALSE : V_TRUE,
-        visible: V_TRUE,
-      },
-    },
-    {
-      id: 3,
-      action: "toggle-pause",
-      props: {
-        label: new GLib.Variant("s", currentPaused ? "Resume Dictation" : "Pause Dictation"),
-        enabled: V_TRUE,
-        visible: V_TRUE,
-      },
-    },
-    { id: 4, action: null, props: { type: V_SEP, visible: V_TRUE } },
-    {
-      id: 5,
-      action: "quit",
-      props: { label: new GLib.Variant("s", "Quit OpenScribe"), enabled: V_TRUE, visible: V_TRUE },
-    },
+  const speakerLabel = SPEAKER_MODES.find((m) => m.mode === currentSpeakerMode)?.label ?? "Everyone";
+  const flushShort = FLUSH_MODES.find((m) => m.strategy === currentCommitStrategy)?.short ?? "Turn Prediction";
+
+  const primaryList = [...supportedLanguages];
+  if (currentLanguage && !primaryList.some((l) => l.code === currentLanguage)) {
+    primaryList.push({ code: currentLanguage, label: currentLanguage });
+  }
+
+  const secondaryList = supportedLanguages.filter((l) => l.code !== currentLanguage);
+  if (
+    currentSecondaryLanguage &&
+    currentSecondaryLanguage !== currentLanguage &&
+    !secondaryList.some((l) => l.code === currentSecondaryLanguage)
+  ) {
+    secondaryList.push({ code: currentSecondaryLanguage, label: currentSecondaryLanguage });
+  }
+
+  const primaryChildren = [
+    toggleItem(100, "Auto-detect", true, currentLanguage === "", () =>
+      emitDictationPatch({ language: "", secondaryLanguage: "" }),
+    ),
+    ...primaryList.map((lang, idx) =>
+      toggleItem(101 + idx, lang.label, true, currentLanguage === lang.code, () =>
+        emitDictationPatch({ language: lang.code }),
+      ),
+    ),
   ];
+
+  const secondaryChildren = [
+    toggleItem(200, "None", true, currentSecondaryLanguage === "", () =>
+      emitDictationPatch({ secondaryLanguage: "" }),
+    ),
+    ...secondaryList.map((lang, idx) =>
+      toggleItem(201 + idx, lang.label, true, currentSecondaryLanguage === lang.code, () =>
+        emitDictationPatch({ secondaryLanguage: lang.code }),
+      ),
+    ),
+  ];
+
+  const hasPrimary = Boolean(currentLanguage);
+
+  menuRoot = {
+    id: 0,
+    props: ROOT_PROPS,
+    children: [
+      actionItem(1, "Open OpenScribe…", () => {
+        const payload = { action: "open-ui" };
+        if (lastActivationToken) {
+          payload.activationToken = lastActivationToken;
+          lastActivationToken = "";
+        }
+        emit(payload);
+      }),
+      actionItem(
+        2,
+        currentHandsFree ? "Stop Listening (Esc)" : "Start Hands-Free Listening",
+        () => emit({ action: "handsfree-toggle" }),
+        !currentPaused,
+      ),
+      actionItem(
+        3,
+        currentPaused ? "Resume Dictation" : "Pause Dictation",
+        () => emit({ action: "toggle-pause" }),
+      ),
+      sepItem(4),
+      submenuItem(
+        10,
+        `Speakers: ${speakerLabel}`,
+        SPEAKER_MODES.map(({ id, mode, label }) =>
+          toggleItem(id, label, true, currentSpeakerMode === mode, () =>
+            emitDictationPatch({ speakerMode: mode }),
+          ),
+        ),
+      ),
+      submenuItem(20, `Language: ${languageSummary()}`, [
+        submenuItem(21, `Primary: ${langLabel(currentLanguage, "Auto-detect")}`, primaryChildren),
+        submenuItem(
+          22,
+          `Secondary: ${hasPrimary ? langLabel(currentSecondaryLanguage, "None") : "None (auto)"}`,
+          secondaryChildren,
+          hasPrimary,
+        ),
+        sepItem(23),
+        toggleItem(24, "Mid-sentence switching", false, currentMultilangMode, () =>
+          emitDictationPatch({ multilangMode: !currentMultilangMode }),
+        ),
+      ]),
+      submenuItem(
+        30,
+        `Flush Mode: ${flushShort}`,
+        FLUSH_MODES.map(({ id, strategy, label }) =>
+          toggleItem(id, label, true, currentCommitStrategy === strategy, () =>
+            emitDictationPatch({ commitStrategy: strategy }),
+          ),
+        ),
+      ),
+      toggleItem(40, "Strip Fillers", false, currentNoVerbatim, () =>
+        emitDictationPatch({ noVerbatim: !currentNoVerbatim }),
+      ),
+      sepItem(49),
+      actionItem(5, "Quit OpenScribe", () => {
+        emit({ action: "quit" });
+        loop.quit();
+      }),
+    ],
+  };
+
+  menuById = new Map();
+  indexTree(menuRoot);
 }
 rebuildMenuItems();
+
+function serializeNode(node, depth) {
+  const expand = depth < 0 || depth > 0;
+  const nextDepth = depth < 0 ? -1 : depth - 1;
+  const children = expand
+    ? node.children.map((c) => new GLib.Variant("(ia{sv}av)", serializeNode(c, nextDepth)))
+    : [];
+  return [node.id, node.props, children];
+}
 
 const sniImpl = {
   get Category() { return "ApplicationStatus"; },
@@ -183,39 +365,28 @@ const menuImpl = {
   get Status() { return "normal"; },
   get IconThemePath() { return iconDir ? [iconDir] : []; },
 
-  GetLayout(parentId) {
-    if (parentId !== 0) {
-      const found = menuItems.find((i) => i.id === parentId);
-      return [menuRevision, [parentId, found ? found.props : {}, []]];
-    }
-    const children = menuItems.map((i) => new GLib.Variant("(ia{sv}av)", [i.id, i.props, []]));
-    return [menuRevision, [0, ROOT_PROPS, children]];
+  GetLayout(parentId, recursionDepth) {
+    const node = menuById.get(parentId);
+    if (!node) return [menuRevision, [parentId, {}, []]];
+    return [menuRevision, serializeNode(node, recursionDepth)];
   },
 
   GetGroupProperties(ids) {
     const out = [];
     for (const id of ids) {
-      const found = menuItems.find((i) => i.id === id);
-      if (found) out.push([id, found.props]);
+      const node = menuById.get(id);
+      if (node) out.push([id, node.props]);
     }
     return out;
   },
 
   GetProperty(id, name) {
-    return menuItems.find((i) => i.id === id)?.props[name] ?? V_EMPTY;
+    return menuById.get(id)?.props[name] ?? V_EMPTY;
   },
 
   Event(id, eventId) {
     if (eventId !== "clicked") return;
-    const found = menuItems.find((i) => i.id === id);
-    if (!found?.action) return;
-    const payload = { action: found.action };
-    if (found.action === "open-ui" && lastActivationToken) {
-      payload.activationToken = lastActivationToken;
-      lastActivationToken = "";
-    }
-    emit(payload);
-    if (found.action === "quit") loop.quit();
+    menuById.get(id)?.onClick?.();
   },
 
   EventGroup(events) {
@@ -277,9 +448,22 @@ function readNextLine() {
   });
 }
 
+function notifyMenuChanged() {
+  rebuildMenuItems();
+  menuRevision++;
+  menuExport.emit_signal("LayoutUpdated", new GLib.Variant("(ui)", [menuRevision, 0]));
+}
+
 function handleDaemonMessage(raw) {
   try {
     const msg = JSON.parse(raw);
+
+    if (msg.type === "init" && Array.isArray(msg.languages) && msg.languages.length > 0) {
+      supportedLanguages = msg.languages.filter((l) => l && typeof l.code === "string" && typeof l.label === "string");
+      notifyMenuChanged();
+      return;
+    }
+
     if (msg.type !== "state") return;
 
     let icon = "openscribe-idle";
@@ -292,6 +476,15 @@ function handleDaemonMessage(raw) {
     const nextLabel = msg.label || "";
     const nextPaused = Boolean(msg.paused);
     const nextHandsFree = msg.state === "handsfree_recording";
+    const nextSpeakerMode = msg.speakerMode || currentSpeakerMode;
+    const nextLanguage = typeof msg.language === "string" ? msg.language : currentLanguage;
+    const nextSecondaryLanguage =
+      typeof msg.secondaryLanguage === "string" ? msg.secondaryLanguage : currentSecondaryLanguage;
+    const nextMultilangMode =
+      typeof msg.multilangMode === "boolean" ? msg.multilangMode : currentMultilangMode;
+    const nextCommitStrategy = msg.commitStrategy || currentCommitStrategy;
+    const nextNoVerbatim =
+      typeof msg.noVerbatim === "boolean" ? msg.noVerbatim : currentNoVerbatim;
 
     if (icon !== currentIcon) {
       currentIcon = icon;
@@ -305,12 +498,25 @@ function handleDaemonMessage(raw) {
       sniExport.emit_signal("XAyatanaNewLabel", new GLib.Variant("(ss)", [currentLabel, ""]));
     }
 
-    if (nextPaused !== currentPaused || nextHandsFree !== currentHandsFree) {
+    if (
+      nextPaused !== currentPaused ||
+      nextHandsFree !== currentHandsFree ||
+      nextSpeakerMode !== currentSpeakerMode ||
+      nextLanguage !== currentLanguage ||
+      nextSecondaryLanguage !== currentSecondaryLanguage ||
+      nextMultilangMode !== currentMultilangMode ||
+      nextCommitStrategy !== currentCommitStrategy ||
+      nextNoVerbatim !== currentNoVerbatim
+    ) {
       currentPaused = nextPaused;
       currentHandsFree = nextHandsFree;
-      rebuildMenuItems();
-      menuRevision++;
-      menuExport.emit_signal("LayoutUpdated", new GLib.Variant("(ui)", [menuRevision, 0]));
+      currentSpeakerMode = nextSpeakerMode;
+      currentLanguage = nextLanguage;
+      currentSecondaryLanguage = nextSecondaryLanguage;
+      currentMultilangMode = nextMultilangMode;
+      currentCommitStrategy = nextCommitStrategy;
+      currentNoVerbatim = nextNoVerbatim;
+      notifyMenuChanged();
     }
   } catch {}
 }

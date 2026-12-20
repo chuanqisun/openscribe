@@ -5,10 +5,13 @@
  * so `openscribe` ships as a truly self-contained single executable.
  */
 import inputdBin from "../dist/openscribe-inputd" with { type: "file" };
+import ibusGjs from "../shell/ibus.gjs" with { type: "file" };
 import trayGjs from "../shell/tray.gjs" with { type: "file" };
 import webviewGjs from "../shell/webview.gjs" with { type: "file" };
 import osdMetadata from "../shell/gnome-osd/metadata.json" with { type: "file" };
+// @ts-ignore Bun `with { type: "file" }` returns a string path (TS 5.x resolves `.js` files before ambient wildcards)
 import osdExtension from "../shell/gnome-osd/extension.js" with { type: "file" };
+// @ts-ignore Bun `with { type: "file" }` returns a string path
 import osdJs from "../shell/gnome-osd/osd.js" with { type: "file" };
 import osdCss from "../shell/gnome-osd/stylesheet.css" with { type: "file" };
 import iconLogo from "../assets/icons/openscribe.svg" with { type: "file" };
@@ -28,6 +31,7 @@ import { runDaemonCli } from "./daemon.ts";
 
 registerEmbeddedAssets([
   { relPath: "dist/openscribe-inputd", embeddedPath: inputdBin, executable: true },
+  { relPath: "shell/ibus.gjs", embeddedPath: ibusGjs, executable: true },
   { relPath: "shell/tray.gjs", embeddedPath: trayGjs, executable: true },
   { relPath: "shell/webview.gjs", embeddedPath: webviewGjs, executable: true },
   { relPath: "shell/gnome-osd/metadata.json", embeddedPath: osdMetadata },
