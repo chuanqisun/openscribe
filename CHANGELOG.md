@@ -1,3 +1,7 @@
+## v1.3.0
+
+- Changed: super+v to start any mode, hold v to push to talk
+
 ## v1.2.2
 
 - Fixed: performance issue with transcript rendering
