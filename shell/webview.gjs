@@ -11,12 +11,21 @@ if (!ARGV[0]) {
   System.exit(1);
 }
 
+const APP_ID = "dev.openscribe.MiniUI";
+
 let WebKit6 = null;
 try {
   WebKit6 = (await import("gi://WebKit?version=6.0")).default;
 } catch {}
 
 const { default: Gio } = await import("gi://Gio");
+const { default: GLib } = await import("gi://GLib");
+
+// GTK 3 on Wayland sets xdg_toplevel.app_id from GLib prgname ("gjs" by default)
+// instead of Gtk.Application's application_id, preventing GNOME/Wayland docks from
+// matching StartupWMClass=dev.openscribe.MiniUI in openscribe.desktop.
+GLib.set_prgname(APP_ID);
+GLib.set_application_name("OpenScribe");
 
 function attachExternalLinkHandler(webview, WK) {
   webview.connect("decide-policy", (_view, decision, type) => {
@@ -45,7 +54,7 @@ if (WebKit6) {
   await import("gi://Gtk?version=4.0");
   const { default: Adw } = await import("gi://Adw?version=1");
   app = new Adw.Application({
-    application_id: "dev.openscribe.MiniUI",
+    application_id: APP_ID,
     flags: Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
   });
   createWindow = (onClosed) => {
@@ -76,7 +85,7 @@ if (WebKit6) {
   const { default: Gtk } = await import("gi://Gtk?version=3.0");
   const { default: WebKit2 } = await import("gi://WebKit2?version=4.1");
   app = new Gtk.Application({
-    application_id: "dev.openscribe.MiniUI",
+    application_id: APP_ID,
     flags: Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
   });
   createWindow = (onClosed) => {
@@ -110,4 +119,4 @@ app.connect("command-line", (_app, cmdLine) => {
   return 0;
 });
 
-System.exit(app.run(["openscribe-ui", ...ARGV]));
+System.exit(app.run([APP_ID, ...ARGV]));

@@ -3,8 +3,9 @@
 Lightweight speech-to-text dictation for Linux (Wayland & X11), powered by **ElevenLabs Scribe v3 Live**.
 
 - Designed for Linux
-- Push to talk or hands-free listening
-- Filter out background speakers
+- Push-to-talk or hands-free listening
+- Multi-speaker diarization & background speaker filtering
+- Mid-sentence language switching
 - System tray integration
 
 ## Screenshot

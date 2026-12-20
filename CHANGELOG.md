@@ -1,3 +1,7 @@
+## v1.2.1
+
+- Fixed: task bar icon not rendering
+
 ## v1.2.0
 
 - Added: mic selector in tray menu
