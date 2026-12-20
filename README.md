@@ -11,7 +11,7 @@ Lightweight speech-to-text dictation for Linux (Wayland & X11), powered by **Ele
 ## Screenshot
 
 <p>
-  <img src="./assets/screenshot.png" alt="OpenScribe interface" width="800" />
+  <img src="./assets/screenshot.webp" alt="OpenScribe interface" width="800" />
 </p>
 
 ## Install
