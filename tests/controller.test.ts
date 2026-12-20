@@ -102,7 +102,7 @@ describe("OpenScribeController live segment flushing", () => {
     controller.dispatch({ type: "trigger_up", ts: 2000 });
     await Bun.sleep(30);
 
-    expect(typedCalls).toEqual(["First sentence.", " Second sentence."]);
+    expect(typedCalls).toEqual(["First sentence.", " Second sentence.", " "]);
     expect(controller.getSnapshot().state).toBe("idle");
     expect(controller.getSnapshot().lastTranscript).toBe("First sentence. Second sentence.");
     controller.shutdown();
@@ -283,7 +283,7 @@ describe("OpenScribeController live segment flushing", () => {
 
     expect(controller.getSnapshot().state).toBe("idle");
     expect(captureStops).toBe(1);
-    expect(typedCalls).toEqual(["Turn one.", " Turn two.", " Turn three."]);
+    expect(typedCalls).toEqual(["Turn one.", " Turn two.", " Turn three.", " "]);
     expect(committedSeqs).toEqual([1, 2, 3]);
     expect(controller.getSnapshot().metrics.endToFinalMs).toBeGreaterThanOrEqual(25);
     controller.clearTranscript();
@@ -426,7 +426,7 @@ describe("OpenScribeController live segment flushing", () => {
       uiWs2.close();
 
       // Text MUST be injected because the focused UI WS already closed!
-      expect(typedCalls).toEqual(["Focused test"]);
+      expect(typedCalls).toEqual(["Focused test", " "]);
       // High-frequency audio chunks went to RMS channel, NOT semantic state broadcasts
       expect(rmsEmits).toBeGreaterThanOrEqual(5);
       expect(stateEmits).toBeLessThanOrEqual(6);
@@ -553,6 +553,10 @@ describe("OpenScribeController live segment flushing", () => {
       await $`mkdir -p ${osdLink}`.quiet();
       await mgr.installGnomeOsd();
       expect((await $`readlink -f ${osdLink}`.text()).trim().endsWith("/shell/gnome-osd")).toBe(true);
+
+      // Trailing space defaults to enabled and can be disabled cleanly
+      expect(mergeConfig(DEFAULT_CONFIG, {}).input.appendTrailingSpace).toBe(true);
+      expect(mergeConfig(DEFAULT_CONFIG, { input: { ...DEFAULT_CONFIG.input, appendTrailingSpace: false } }).input.appendTrailingSpace).toBe(false);
 
       // Legacy config migration + hold threshold clamping/snapping
       expect(normalizeHoldThresholdMs(50)).toBe(100);

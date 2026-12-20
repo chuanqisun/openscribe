@@ -59,7 +59,7 @@ export const DEFAULT_CONFIG: OpenScribeConfig = {
   input: {
     inputdSocket: "",
     typeDelayMs: 2,
-    appendTrailingSpace: false,
+    appendTrailingSpace: true,
   },
   ui: {
     port: 47832,
@@ -121,11 +121,16 @@ export function mergeConfig(base: OpenScribeConfig, patch: Partial<OpenScribeCon
   const mergedAudio = { ...base.audio, ...(patch.audio ?? {}) };
   mergedAudio.deviceId = (mergedAudio.deviceId ?? "").trim() || "default";
 
+  const mergedInput = { ...base.input, ...(patch.input ?? {}) };
+  if (typeof mergedInput.appendTrailingSpace !== "boolean") {
+    mergedInput.appendTrailingSpace = base.input.appendTrailingSpace;
+  }
+
   return {
     hotkey: mergedHotkey,
     audio: mergedAudio,
     elevenlabs: mergedEl,
-    input: { ...base.input, ...(patch.input ?? {}) },
+    input: mergedInput,
     ui: { ...base.ui, ...(patch.ui ?? {}) },
   };
 }

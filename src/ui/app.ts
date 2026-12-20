@@ -51,6 +51,7 @@ const osdSetupBtn = $<HTMLButtonElement>("osd-setup-btn");
 const autostartCheck = $<HTMLInputElement>("autostart-check");
 const setupMsg = $<HTMLParagraphElement>("setup-msg");
 const modelInput = $<HTMLInputElement>("model-input");
+const trailingSpaceCheck = $<HTMLInputElement>("trailing-space-check");
 const logList = $<HTMLDivElement>("log-list");
 const appVersion = $<HTMLSpanElement>("app-version");
 const repoLink = $<HTMLAnchorElement>("repo-link");
@@ -449,6 +450,7 @@ function renderConfig(cfg: OpenScribeConfig): void {
     noVerbatim: cfg.elevenlabs.noVerbatim ?? true,
   });
   modelInput.value = cfg.elevenlabs.modelId;
+  trailingSpaceCheck.checked = cfg.input.appendTrailingSpace !== false;
   modSelect.value = cfg.hotkey.modifier;
   keyInput.value = cfg.hotkey.key;
   stopKeyInput.value = cfg.hotkey.stopKey;
@@ -507,6 +509,9 @@ async function saveConfigPatch(): Promise<void> {
           key: keyInput.value.trim().toLowerCase() || "v",
           stopKey: stopKeyInput.value.trim().toLowerCase() || "escape",
           holdThresholdMs: Number(holdThresholdSlider.value) || 500,
+        },
+        input: {
+          appendTrailingSpace: trailingSpaceCheck.checked,
         },
       }),
     }),
@@ -630,7 +635,7 @@ langSelect.addEventListener("change", () => {
   populateLanguageSelects(langSelect.value, secondaryLangSelect.value);
   void saveConfigPatch();
 });
-for (const input of [micSelect, secondaryLangSelect, multilangCheck, modSelect, keyInput, stopKeyInput, holdThresholdSlider, modelInput]) {
+for (const input of [micSelect, secondaryLangSelect, multilangCheck, modSelect, keyInput, stopKeyInput, holdThresholdSlider, modelInput, trailingSpaceCheck]) {
   input.addEventListener("change", () => void saveConfigPatch());
 }
 
