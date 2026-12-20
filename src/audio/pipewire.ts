@@ -1,6 +1,5 @@
 import type { AudioDevice } from "../core/types.ts";
 import {
-  commandExists,
   runTextCommand,
   spawnRawPcmCapture,
   type AudioBackend,
@@ -83,7 +82,7 @@ export class PipeWireAudioBackend implements AudioBackend {
   readonly name = "pipewire" as const;
 
   async isAvailable(): Promise<boolean> {
-    if (!commandExists("pw-record") || !commandExists("pw-dump")) return false;
+    if (!Bun.which("pw-record") || !Bun.which("pw-dump")) return false;
     try {
       await runTextCommand(["pw-dump", "Metadata"]);
       return true;

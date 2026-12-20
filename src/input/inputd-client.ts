@@ -46,10 +46,6 @@ export class InputdClient implements InputBackend {
     this.parser = createLineParser((line) => this.handleMessage(line));
   }
 
-  isConnected(): boolean {
-    return this.connected;
-  }
-
   getStatus(): InputdStatus {
     return {
       connected: this.connected,

@@ -216,6 +216,11 @@ export interface StateSnapshot extends DictationOptions {
   activeDeviceId: string;
 }
 
+/** WebSocket `state` payload; omits `lastTranscript` when unchanged (e.g. interim partials & OSD). */
+export type StateBroadcast = Omit<StateSnapshot, "lastTranscript"> & {
+  lastTranscript?: string;
+};
+
 /** Semantic events sent from any hotkey backend (openscribe-inputd, portal, CLI, UI). */
 export type HotkeyInputEvent =
   | { type: "trigger_down"; ts?: number }

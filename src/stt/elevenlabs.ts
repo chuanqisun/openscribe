@@ -186,19 +186,10 @@ export class DiarizedTranscriptState {
     return this.formatTurns(this.collapseSettled());
   }
 
-  renderPreview(): { fullPreview: string; unsettledSuffix: string } {
-    const settledTurns = this.collapseSettled();
-    const settledText = this.formatTurns(settledTurns);
-    if (this.partialRuns.length === 0) {
-      return { fullPreview: settledText, unsettledSuffix: "" };
-    }
-    const last = settledTurns[settledTurns.length - 1];
-    const suffix = appendFormattedRuns(
-      this.partialRuns,
-      { hasOutput: settledTurns.length > 0, speakerId: last?.speakerId ?? null, tail: last?.text ?? "" },
-      this.speakerNames,
-    );
-    return { fullPreview: settledText + suffix, unsettledSuffix: suffix };
+  /** Computes only the unsettled interim suffix in O(1) using `injectCursor` (never re-joins history). */
+  renderPartialSuffix(): string {
+    if (this.partialRuns.length === 0) return "";
+    return appendFormattedRuns(this.partialRuns, { ...this.injectCursor }, this.speakerNames);
   }
 
   private commitRuns(incoming: SpeakerRun[]): { delta: string; fullText: string } {
@@ -219,18 +210,15 @@ export class DiarizedTranscriptState {
     return this.commitRuns(pending);
   }
 
-  setPartial(
-    words: ScribeWordToken[],
-    fallbackText?: string,
-  ): { fullPreview: string; unsettledSuffix: string } {
+  setPartial(words: ScribeWordToken[], fallbackText?: string): string {
     this.partialRuns = extractSpeakerRuns(words, fallbackText);
-    return this.renderPreview();
+    return this.renderPartialSuffix();
   }
 
   mergeSpeaker(
     fromId: string,
     toId: string,
-  ): { changed: boolean; fullText: string; preview: { fullPreview: string; unsettledSuffix: string } } {
+  ): { changed: boolean; fullText: string; unsettledSuffix: string } {
     let changed = false;
     for (const list of [this.runs, this.partialRuns]) {
       for (const r of list) {
@@ -246,18 +234,18 @@ export class DiarizedTranscriptState {
       delete this.speakerNames[fromId];
       changed = true;
     }
-    return { changed, fullText: this.renderSettled(), preview: this.renderPreview() };
+    return { changed, fullText: this.renderSettled(), unsettledSuffix: this.renderPartialSuffix() };
   }
 
   setSpeakerNames(
     rawMap: Record<string, unknown>,
-  ): { fullText: string; preview: { fullPreview: string; unsettledSuffix: string } } {
+  ): { fullText: string; unsettledSuffix: string } {
     const next: Record<string, string> = {};
     for (const [id, name] of Object.entries(rawMap)) {
       if (typeof name === "string" && name.trim()) next[id] = name.trim();
     }
     this.speakerNames = next;
-    return { fullText: this.renderSettled(), preview: this.renderPreview() };
+    return { fullText: this.renderSettled(), unsettledSuffix: this.renderPartialSuffix() };
   }
 
   hasPartial(): boolean {
@@ -336,7 +324,6 @@ export class ElevenLabsScribeProvider implements SttProvider {
       commitStrategy,
       keepaliveIntervalMs,
       signal,
-      onState,
       onPartial,
       onCommittedSegment,
       onTranscriptUpdate,
@@ -356,7 +343,6 @@ export class ElevenLabsScribeProvider implements SttProvider {
     let wsHeaders: Record<string, string> | undefined;
 
     if (this.config.authMode === "token" && !this.wsBaseUrlOverride) {
-      onState?.("fetching_token");
       const resp = await fetch(`https://${host}/v1/single-use-token/realtime_scribe`, {
         method: "POST",
         headers: { "xi-api-key": trimmedKey },
@@ -371,7 +357,6 @@ export class ElevenLabsScribeProvider implements SttProvider {
     }
 
     const baseWs = this.wsBaseUrlOverride ?? `wss://${host}/v1/speech-to-text/realtime`;
-    onState?.("connecting");
     const ws = this.wsFactory(`${baseWs}?${params.toString()}`, wsHeaders ? { headers: wsHeaders } : undefined);
 
     let markReady!: () => void;
@@ -398,13 +383,8 @@ export class ElevenLabsScribeProvider implements SttProvider {
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
     let finishSession!: (finalText: string) => void;
 
-    const renderJoined = (includePartial: boolean): string =>
-      [...segments, includePartial ? partialText : ""]
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .join(" ");
-
-    const currentFinalText = (): string => (namedMode ? diarized.renderSettled() : renderJoined(false));
+    const currentFinalText = (): string =>
+      namedMode ? diarized.renderSettled() : segments.map((s) => s.trim()).filter(Boolean).join(" ");
 
     const emitSegment = (segText: string, trim = true) => {
       const out = trim ? segText.trim() : segText;
@@ -474,18 +454,14 @@ export class ElevenLabsScribeProvider implements SttProvider {
               const words = Array.isArray(msg.words) ? (msg.words as ScribeWordToken[]) : [];
               const rawText = typeof msg.text === "string" ? msg.text : "";
               if (namedMode) {
-                const { fullPreview, unsettledSuffix } = diarized.setPartial(words, rawText);
-                partialText = unsettledSuffix;
-                onPartial?.(fullPreview, unsettledSuffix);
-                return;
-              }
-              if (onlyMeMode && words.length > 0) {
+                partialText = diarized.setPartial(words, rawText);
+              } else if (onlyMeMode && words.length > 0) {
                 const previewSpeaker = lockedSpeakerId ?? findFirstSpeakerId(words);
                 partialText = previewSpeaker ? extractSpeakerText(words, previewSpeaker) : "";
               } else {
                 partialText = rawText;
               }
-              onPartial?.(renderJoined(true), partialText);
+              onPartial?.(partialText);
               return;
             }
 
@@ -498,12 +474,12 @@ export class ElevenLabsScribeProvider implements SttProvider {
 
               if (!diarizeEnabled) {
                 emitSegment(segText);
-                onPartial?.(renderJoined(false), "");
-                if (commitSent) finishSession(renderJoined(false));
+                onPartial?.("");
+                if (commitSent) finishSession(currentFinalText());
                 return;
               }
               if (!segText) {
-                onPartial?.(currentFinalText(), "");
+                onPartial?.("");
                 if (commitSent) finishSession(currentFinalText());
                 return;
               }
@@ -526,12 +502,11 @@ export class ElevenLabsScribeProvider implements SttProvider {
                 const { delta, fullText } = diarized.addCommitted(words, fallbackText);
                 emitSegment(delta, false);
                 onTranscriptUpdate?.(fullText);
-                onPartial?.(fullText, "");
               } else {
                 if (!lockedSpeakerId) lockedSpeakerId = findFirstSpeakerId(words);
                 emitSegment(lockedSpeakerId ? extractSpeakerText(words, lockedSpeakerId) : "");
-                onPartial?.(renderJoined(false), "");
               }
+              onPartial?.("");
               if (commitSent && awaitingDiarizeIndex !== null && idx >= awaitingDiarizeIndex) {
                 finishSession(currentFinalText());
               }
@@ -548,8 +523,8 @@ export class ElevenLabsScribeProvider implements SttProvider {
                 const res = diarized.mergeSpeaker(fromId, toId);
                 if (res.changed) {
                   onTranscriptUpdate?.(res.fullText);
-                  partialText = res.preview.unsettledSuffix;
-                  onPartial?.(res.preview.fullPreview, res.preview.unsettledSuffix);
+                  partialText = res.unsettledSuffix;
+                  onPartial?.(res.unsettledSuffix);
                 }
               }
               return;
@@ -559,8 +534,8 @@ export class ElevenLabsScribeProvider implements SttProvider {
               if (namedMode && msg.speaker_names && typeof msg.speaker_names === "object") {
                 const res = diarized.setSpeakerNames(msg.speaker_names as Record<string, unknown>);
                 onTranscriptUpdate?.(res.fullText);
-                partialText = res.preview.unsettledSuffix;
-                onPartial?.(res.preview.fullPreview, res.preview.unsettledSuffix);
+                partialText = res.unsettledSuffix;
+                onPartial?.(res.unsettledSuffix);
               }
               return;
 
@@ -599,7 +574,6 @@ export class ElevenLabsScribeProvider implements SttProvider {
       await Promise.race([ready, settledDone]);
       if (settled) return await resultPromise;
 
-      onState?.("streaming");
       let totalInputBytes = 0;
 
       while (!settled && ws.readyState === WS_OPEN) {
@@ -621,7 +595,6 @@ export class ElevenLabsScribeProvider implements SttProvider {
 
       commitSent = true;
       commitSentAt = performance.now();
-      onState?.("committing");
       sendChunk(held ?? new Uint8Array(0), true);
       held = null;
 
@@ -637,12 +610,12 @@ export class ElevenLabsScribeProvider implements SttProvider {
           partialText = "";
           emitSegment(delta, false);
           onTranscriptUpdate?.(fullText);
-          onPartial?.(fullText, "");
+          onPartial?.("");
         } else if (!namedMode && partialText.trim()) {
           const leftover = partialText.trim();
           partialText = "";
           emitSegment(leftover);
-          onPartial?.(renderJoined(false), "");
+          onPartial?.("");
         }
         finishSession(currentFinalText());
       }, settleMs);

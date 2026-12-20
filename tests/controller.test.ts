@@ -53,7 +53,6 @@ describe("OpenScribeController live segment flushing", () => {
     };
 
     const mockInput: InputBackend = {
-      isConnected: () => true,
       getStatus: () => ({ connected: true, grabbedNames: ["Test Kbd"], deniedNames: [] }),
       start() {},
       stop() {},
@@ -146,7 +145,6 @@ describe("OpenScribeController live segment flushing", () => {
     };
 
     const mockInput: InputBackend = {
-      isConnected: () => true,
       getStatus: () => ({ connected: true, grabbedNames: ["Test Kbd"], deniedNames: [] }),
       start() {},
       stop() {},
@@ -227,7 +225,6 @@ describe("OpenScribeController live segment flushing", () => {
       },
     };
     const mockInput: InputBackend = {
-      isConnected: () => true,
       getStatus: () => ({ connected: true, grabbedNames: ["Test Kbd"], deniedNames: [] }),
       start() {}, stop() {}, updateBinding() {}, setGrabEscape() {}, rescan() {},
       async typeText(text) { typedCalls.push(text); return { injected: true, method: "uinput" }; },
@@ -288,7 +285,6 @@ describe("OpenScribeController live segment flushing", () => {
       },
     };
     const mockInput: InputBackend = {
-      isConnected: () => true,
       getStatus: () => ({ connected: true, grabbedNames: ["Test Kbd"], deniedNames: [] }),
       start() {}, stop() {}, updateBinding() {}, setGrabEscape() {}, rescan() {},
       async typeText(text) { typedCalls.push(text); return { injected: true, method: "uinput" }; },
@@ -371,7 +367,6 @@ describe("OpenScribeController live segment flushing", () => {
       },
       secretStore: new SecretStore({ env: { ELEVENLABS_API_KEY: "test_key" } }),
       inputBackend: {
-        isConnected: () => false,
         getStatus: () => ({ connected: false, grabbedNames: [], deniedNames: [] }),
         start() {}, stop() {}, updateBinding() {}, setGrabEscape() {}, rescan() {},
         async typeText() { return { injected: false, method: "none" }; },
@@ -482,7 +477,6 @@ describe("OpenScribeController live segment flushing", () => {
     };
 
     const mockInput: InputBackend = {
-      isConnected: () => true,
       getStatus: () => ({ connected: true, grabbedNames: ["Test Kbd"], deniedNames: [] }),
       start() {},
       stop() {},
@@ -501,7 +495,7 @@ describe("OpenScribeController live segment flushing", () => {
       async transcribeStream(opts) {
         streamNum++;
         if (streamNum === 1) {
-          opts.onPartial?.("Speaker 1: Hi", "Speaker 1: Hi");
+          opts.onPartial?.("Speaker 1: Hi");
           opts.onCommittedSegment?.("Speaker 1: Hi, I'm Dana.");
           opts.onTranscriptUpdate?.("Speaker 1: Hi, I'm Dana.");
           await Bun.sleep(15);
@@ -584,6 +578,132 @@ describe("OpenScribeController live segment flushing", () => {
       expect(controller.getSnapshot().lastTranscript).toBe("Dana: Hi, I'm Dana.\nSpeaker 2: Hey Dana!");
     } finally {
       controller.shutdown();
+      if (prevXdg === undefined) delete Bun.env.XDG_CONFIG_HOME;
+      else Bun.env.XDG_CONFIG_HOME = prevXdg;
+      await $`rm -rf ${tmpCfg}`.nothrow().quiet();
+    }
+  });
+
+  test("WS broadcasts omit lastTranscript on interim partials and for role=osd clients, while syncing Everyone + Names and Clear", async () => {
+    const tmpCfg = `/tmp/openscribe-ws-slim-${Date.now()}`;
+    const prevXdg = Bun.env.XDG_CONFIG_HOME;
+    Bun.env.XDG_CONFIG_HOME = tmpCfg;
+
+    const mockAudio: AudioBackend = {
+      name: "pipewire",
+      async isAvailable() { return true; },
+      async listDevices() { return []; },
+      startCapture(opts) {
+        const timer = setInterval(() => opts.onChunk(new Uint8Array(640), 0.2), 20);
+        return { async stop() { clearInterval(timer); }, abort() { clearInterval(timer); } };
+      },
+    };
+    const mockInput: InputBackend = {
+      getStatus: () => ({ connected: false, grabbedNames: [], deniedNames: [] }),
+      start() {}, stop() {}, updateBinding() {}, setGrabEscape() {}, rescan() {},
+      async typeText() { return { injected: true, method: "uinput" }; },
+    };
+
+    let run = 0;
+    const mockStt: SttProvider = {
+      id: "mock-ws-slim",
+      async transcribeStream(opts) {
+        run++;
+        if (run === 1) {
+          opts.onPartial?.("hello");
+          await Bun.sleep(15);
+          opts.onPartial?.("hello world");
+          await Bun.sleep(15);
+          opts.onCommittedSegment?.("Hello world.");
+          return { text: "Hello world.", segments: ["Hello world."], connectMs: 5, flushToCommitMs: 5, bytesTransmitted: 640, chunksSent: 1 };
+        }
+        opts.onPartial?.("Speaker 1: hi");
+        await Bun.sleep(15);
+        opts.onCommittedSegment?.("Speaker 1: Hi.");
+        opts.onTranscriptUpdate?.("Speaker 1: Hi.");
+        await Bun.sleep(15);
+        opts.onPartial?.(" there");
+        await Bun.sleep(15);
+        opts.onTranscriptUpdate?.("Alex: Hi.");
+        return { text: "Alex: Hi.", segments: ["Speaker 1: Hi."], connectMs: 5, flushToCommitMs: 5, bytesTransmitted: 640, chunksSent: 1 };
+      },
+    };
+
+    const controller = new OpenScribeController({
+      config: { ...DEFAULT_CONFIG, audio: { ...DEFAULT_CONFIG.audio, trailingTailMs: 0 } },
+      audioBackend: mockAudio,
+      sttProvider: mockStt,
+      secretStore: new SecretStore({ env: { ELEVENLABS_API_KEY: "xi_test_key" }, dotfilePath: joinPath(tmpCfg, "secrets.json") }),
+      inputBackend: mockInput,
+    });
+    await controller.init();
+
+    const api = await startApiServer({ controller, port: 0, writeRuntimeFile: false });
+    const uiMsgs: Array<{ type: string; data?: Record<string, unknown> }> = [];
+    const osdMsgs: Array<{ type: string; data?: Record<string, unknown> }> = [];
+    const uiWs = new WebSocket(`ws://127.0.0.1:${api.port}/ws?token=${api.token}`);
+    const osdWs = new WebSocket(`ws://127.0.0.1:${api.port}/ws?token=${api.token}&role=osd`);
+    uiWs.onmessage = (ev) => uiMsgs.push(JSON.parse(String(ev.data)) as { type: string; data?: Record<string, unknown> });
+    osdWs.onmessage = (ev) => osdMsgs.push(JSON.parse(String(ev.data)) as { type: string; data?: Record<string, unknown> });
+
+    try {
+      await Promise.all([
+        new Promise((r) => (uiWs.onopen = r)),
+        new Promise((r) => (osdWs.onopen = r)),
+      ]);
+      await Bun.sleep(20);
+      expect(uiMsgs[0]?.type).toBe("state");
+      expect(uiMsgs[0]?.data?.lastTranscript).toBe("");
+      expect(osdMsgs[0]?.type).toBe("state");
+      expect("lastTranscript" in (osdMsgs[0]?.data ?? {})).toBe(false);
+
+      // Run 1 (Everyone mode): partials & commits omit lastTranscript
+      const beforeRun1 = uiMsgs.length;
+      controller.dispatch({ type: "trigger_down", ts: 1000 });
+      await Bun.sleep(70);
+      controller.dispatch({ type: "trigger_up", ts: 1600 });
+      await Bun.sleep(40);
+
+      const everyoneStates = uiMsgs.slice(beforeRun1).filter((m) => m.type === "state");
+      expect(everyoneStates.some((m) => m.data?.interimText === "hello world")).toBe(true);
+      expect(everyoneStates.every((m) => !("lastTranscript" in (m.data ?? {})))).toBe(true);
+
+      // Switching Everyone -> Everyone + Names syncs existing lastTranscript once
+      const beforeSwitch = uiMsgs.length;
+      await controller.updateDictationOptions({ speakerMode: "everyone_with_names" });
+      await Bun.sleep(30);
+      const switchStates = uiMsgs.slice(beforeSwitch).filter((m) => m.type === "state");
+      expect(switchStates.some((m) => m.data?.lastTranscript === "Hello world.")).toBe(true);
+
+      // Run 2 (Everyone + Names): interim partials still omit lastTranscript, commits/renames include it
+      const beforeNamed = uiMsgs.length;
+      controller.dispatch({ type: "trigger_down", ts: 2000 });
+      await Bun.sleep(90);
+      controller.dispatch({ type: "trigger_up", ts: 2600 });
+      await Bun.sleep(40);
+
+      const namedStates = uiMsgs.slice(beforeNamed).filter((m) => m.type === "state");
+      const namedPartial = namedStates.find((m) => m.data?.interimText === " there");
+      expect(namedPartial).toBeDefined();
+      expect("lastTranscript" in (namedPartial?.data ?? {})).toBe(false);
+      expect(namedStates.some((m) => m.data?.lastTranscript === "Hello world.\nAlex: Hi.")).toBe(true);
+
+      // Clear broadcasts empty lastTranscript so Everyone + Names UI clears
+      const beforeClear = uiMsgs.length;
+      controller.clearTranscript();
+      await Bun.sleep(25);
+      const clearStates = uiMsgs.slice(beforeClear).filter((m) => m.type === "state");
+      expect(clearStates.some((m) => m.data?.lastTranscript === "")).toBe(true);
+
+      // OSD never receives lastTranscript, rms, or log frames
+      expect(osdMsgs.length).toBeGreaterThan(0);
+      expect(osdMsgs.every((m) => m.type === "state")).toBe(true);
+      expect(osdMsgs.every((m) => !("lastTranscript" in (m.data ?? {})))).toBe(true);
+    } finally {
+      uiWs.close();
+      osdWs.close();
+      controller.shutdown();
+      await api.stop();
       if (prevXdg === undefined) delete Bun.env.XDG_CONFIG_HOME;
       else Bun.env.XDG_CONFIG_HOME = prevXdg;
       await $`rm -rf ${tmpCfg}`.nothrow().quiet();

@@ -80,8 +80,8 @@ export interface TranscribeStreamOptions {
   commitStrategy: CommitStrategy;
   keepaliveIntervalMs?: number;
   signal?: AbortSignal;
-  onState?: (state: string) => void;
-  onPartial?: (partialText: string, unsettledOnly?: string) => void;
+  /** Emits only the currently unsettled interim text (empty string when cleared/committed). */
+  onPartial?: (unsettledText: string) => void;
   onCommittedSegment?: (segmentText: string) => void;
   onTranscriptUpdate?: (fullTranscript: string) => void;
   onMetrics?: (metrics: Partial<DictationMetrics>) => void;

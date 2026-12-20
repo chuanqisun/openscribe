@@ -16,7 +16,6 @@ export interface TextInjector {
 }
 
 export interface InputBackend {
-  isConnected(): boolean;
   getStatus(): InputdStatus;
   start(onEvent: (event: HotkeyInputEvent) => void): void;
   stop(): void;

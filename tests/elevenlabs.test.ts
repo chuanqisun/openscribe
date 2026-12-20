@@ -120,7 +120,7 @@ describe("ElevenLabsScribeProvider (scribe_v3_live protocol)", () => {
 
       // Verify interim partials and multi-segment accumulated final text
       expect(partials).toContain("hello");
-      expect(partials).toContain("Hello world. this is");
+      expect(partials).toContain("this is");
       expect(result.segments).toEqual(["Hello world.", "This is OpenScribe."]);
       expect(result.text).toBe("Hello world. This is OpenScribe.");
       expect(result.bytesTransmitted).toBe(12);
@@ -320,11 +320,11 @@ describe("ElevenLabsScribeProvider (scribe_v3_live protocol)", () => {
       { text: " ", type: "spacing", speaker_id: "speaker_0" },
       { text: "back", type: "word", speaker_id: null },
     ]);
-    expect(pSame.unsettledSuffix).toBe(" Welcome back");
+    expect(pSame).toBe(" Welcome back");
 
     // Different speaker partial starts on a new prefixed line
     const pDiff = state.setPartial([{ text: "Thanks!", type: "word", speaker_id: "speaker_2" }]);
-    expect(pDiff.unsettledSuffix).toBe("\nSpeaker 3: Thanks!");
+    expect(pDiff).toBe("\nSpeaker 3: Thanks!");
 
     // Commit speaker_2, then speaker_1 (mis-clustered speaker_0), then chained merge speaker_1 -> speaker_0
     const c2 = state.addCommitted([{ text: "Let's", type: "word", speaker_id: "speaker_1" }]);

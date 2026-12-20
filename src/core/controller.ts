@@ -129,9 +129,12 @@ export class OpenScribeController {
   }
 
   async updateConfig(patch: Partial<OpenScribeConfig>): Promise<OpenScribeConfig> {
+    const prevHotkey = this.config.hotkey;
     this.config = mergeConfig(this.config, patch);
-    this.sm.updateConfig(this.config.hotkey);
-    this.inputBackend.updateBinding(this.config.hotkey);
+    if (patch.hotkey && JSON.stringify(prevHotkey) !== JSON.stringify(this.config.hotkey)) {
+      this.sm.updateConfig(this.config.hotkey);
+      this.inputBackend.updateBinding(this.config.hotkey);
+    }
     this.onConfigUpdated?.(this.config);
     await saveConfig(this.config);
     this.log("info", "Configuration saved.");
@@ -427,11 +430,9 @@ export class OpenScribeController {
               commitStrategy: activeStrategy,
               keepaliveIntervalMs: session.mode === "handsfree" ? 5000 : undefined,
               signal: abortController.signal,
-              onPartial: (_joined, unsettledOnly) => {
+              onPartial: (unsettledText) => {
                 if (this.activeSession?.id !== sessionId) return;
-                const current = namedDiarize
-                  ? (unsettledOnly ?? "").trimEnd()
-                  : (unsettledOnly ?? "").trim();
+                const current = namedDiarize ? unsettledText.trimEnd() : unsettledText.trim();
                 if (current === this.interimText) return;
                 this.interimText = current;
                 this.emitSnapshot();

@@ -10,6 +10,7 @@ import {
   type SecretSource,
   type SetupStatus,
   type SpeakerMode,
+  type StateBroadcast,
   type StateSnapshot,
 } from "../core/types.ts";
 import { TranscriptBuffer } from "./transcript-buffer.ts";
@@ -75,7 +76,6 @@ const supportsFieldSizing =
   typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
 
 const buffer = new TranscriptBuffer();
-let currentConfig: OpenScribeConfig | null = null;
 let lastState: StateSnapshot | null = null;
 let currentSetup: SetupStatus | null = null;
 let cachedDevices: AudioDevice[] | null = null;
@@ -84,6 +84,9 @@ let currentCommitStrategy: CommitStrategy = "turn_prediction";
 let lastCommittedSeq = 0;
 let wasActive = false;
 let wasReadOnlyMode = false;
+let lastRoSettled = "";
+let lastRoUnsettled = "";
+let lastSecretKey = "";
 let pttPointerHeld = false;
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 let activeWs: WebSocket | null = null;
@@ -174,34 +177,26 @@ function populateLanguageSelects(primary: string, secondary: string): void {
 }
 
 function syncDictationControls(opts: DictationOptions): void {
+  const normSec = opts.language ? opts.secondaryLanguage : "";
   if (opts.speakerMode !== currentSpeakerMode) renderSpeakerMode(opts.speakerMode);
   if (opts.commitStrategy !== currentCommitStrategy) renderCommitMode(opts.commitStrategy);
-  const normSec = opts.language ? opts.secondaryLanguage : "";
   if (langSelect.options.length === 0 || langSelect.value !== opts.language || secondaryLangSelect.value !== normSec) {
     populateLanguageSelects(opts.language, opts.secondaryLanguage);
   }
   if (multilangCheck.checked !== opts.multilangMode) multilangCheck.checked = opts.multilangMode;
   if (noVerbatimCheck.checked !== opts.noVerbatim) noVerbatimCheck.checked = opts.noVerbatim;
-  if (currentConfig) {
-    Object.assign(currentConfig.elevenlabs, {
-      speakerMode: opts.speakerMode,
-      language: opts.language,
-      secondaryLanguage: normSec,
-      multilangMode: opts.multilangMode,
-      pttCommitStrategy: opts.commitStrategy,
-      handsFreeCommitStrategy: opts.commitStrategy,
-      noVerbatim: opts.noVerbatim,
-    });
-  }
 }
 
 function renderBackdrop(before: string, unsettled: string, after: string): void {
   const hasUnsettled = unsettled.length > 0;
-  transcriptWrap.classList.toggle("has-unsettled", hasUnsettled);
   if (!hasUnsettled) {
-    transcriptBackdrop.replaceChildren();
+    if (transcriptWrap.classList.contains("has-unsettled")) {
+      transcriptWrap.classList.remove("has-unsettled");
+      transcriptBackdrop.replaceChildren();
+    }
     return;
   }
+  transcriptWrap.classList.add("has-unsettled");
   const frag = document.createDocumentFragment();
   if (before) frag.append(document.createTextNode(before));
   const span = document.createElement("span");
@@ -214,6 +209,9 @@ function renderBackdrop(before: string, unsettled: string, after: string): void 
 }
 
 function renderReadOnlyTranscript(settled: string, unsettled: string): void {
+  if (wasReadOnlyMode && settled === lastRoSettled && unsettled === lastRoUnsettled) return;
+  lastRoSettled = settled;
+  lastRoUnsettled = unsettled;
   const nearBottom = transcriptBox.scrollHeight - transcriptBox.scrollTop - transcriptBox.clientHeight <= 16;
   const full = settled + unsettled;
   if (transcriptBox.value !== full) transcriptBox.value = full;
@@ -300,6 +298,9 @@ function renderSetup(setup: SetupStatus): void {
 }
 
 function renderSecretStatus(sec: StateSnapshot["secretStatus"]): void {
+  const key = `${sec.configured}|${sec.source}|${sec.keyringAvailable}|${sec.warning ?? ""}`;
+  if (key === lastSecretKey) return;
+  lastSecretKey = key;
   if (sec.configured) {
     const label = SECRET_LABELS[sec.source];
     apiKeyInput.placeholder = `Saved in ${label}`;
@@ -319,12 +320,15 @@ function renderSecretStatus(sec: StateSnapshot["secretStatus"]): void {
   clearKeyBtn.title = "No saved API key";
 }
 
-function renderState(snap: StateSnapshot): void {
+function renderState(raw: StateBroadcast): void {
+  const snap: StateSnapshot =
+    raw.lastTranscript !== undefined
+      ? (raw as StateSnapshot)
+      : { ...raw, lastTranscript: lastState?.lastTranscript ?? "" };
   const prevGrabbed = lastState?.inputd.grabbedNames.length;
   lastState = snap;
   syncDictationControls(snap);
   if (snap.activeDeviceId && cachedDevices && micSelect.value !== snap.activeDeviceId) {
-    if (currentConfig) currentConfig.audio.deviceId = snap.activeDeviceId;
     renderMicOptions(snap.activeDeviceId);
     if (snap.activeDeviceId !== "default" && !cachedDevices.some((d) => d.id === snap.activeDeviceId)) {
       void loadDevices().catch(() => {});
@@ -342,10 +346,6 @@ function renderState(snap: StateSnapshot): void {
   setClass(handsfreeBtn, isHandsFree ? "btn btn-danger" : "btn");
   handsfreeBtn.disabled = isCommitting || snap.paused;
   setRms(snap.rmsLevel);
-
-  const mod = currentConfig?.hotkey.modifier ?? "super";
-  const key = (currentConfig?.hotkey.key ?? "v").toUpperCase();
-  transcriptBox.placeholder = `Hold ${mod[0]!.toUpperCase()}${mod.slice(1)}+${key} to dictate`;
 
   const latencyMs = snap.metrics.endToFinalMs;
   setText(latencyText, latencyMs !== null ? `Latency: ${latencyMs} ms` : "");
@@ -399,7 +399,6 @@ function renderState(snap: StateSnapshot): void {
 }
 
 function renderConfig(cfg: OpenScribeConfig): void {
-  currentConfig = cfg;
   syncDictationControls({
     speakerMode: cfg.elevenlabs.speakerMode ?? "everyone",
     language: cfg.elevenlabs.language ?? "en",
@@ -412,7 +411,8 @@ function renderConfig(cfg: OpenScribeConfig): void {
   modSelect.value = cfg.hotkey.modifier;
   keyInput.value = cfg.hotkey.key;
   stopKeyInput.value = cfg.hotkey.stopKey;
-  if (lastState) renderState(lastState);
+  const mod = cfg.hotkey.modifier || "super";
+  transcriptBox.placeholder = `Hold ${mod[0]!.toUpperCase()}${mod.slice(1)}+${(cfg.hotkey.key || "v").toUpperCase()} to dictate`;
 }
 
 function appendLog(entry: LogEntry): void {
@@ -442,7 +442,7 @@ function renderMicOptions(selectedId: string): void {
 async function loadDevices(): Promise<void> {
   const { devices } = await api<{ devices: AudioDevice[] }>("/api/v1/devices");
   cachedDevices = devices;
-  renderMicOptions(lastState?.activeDeviceId || currentConfig?.audio.deviceId || "default");
+  renderMicOptions(lastState?.activeDeviceId || "default");
 }
 
 async function saveConfigPatch(): Promise<void> {
@@ -452,7 +452,7 @@ async function saveConfigPatch(): Promise<void> {
     await api<OpenScribeConfig>("/api/v1/config", {
       method: "PATCH",
       body: JSON.stringify({
-        audio: { deviceId: micSelect.value || currentConfig?.audio.deviceId || "default" },
+        audio: { deviceId: micSelect.value || lastState?.activeDeviceId || "default" },
         elevenlabs: {
           modelId: modelInput.value.trim() || "scribe_v3_live",
           language: primaryLang,
@@ -587,7 +587,13 @@ for (const btn of speakerModeBtns) {
     const mode = btn.dataset.mode as SpeakerMode | undefined;
     if (!mode || mode === currentSpeakerMode) return;
     renderSpeakerMode(mode);
-    if (lastState) renderState({ ...lastState, speakerMode: mode });
+    if (lastState) {
+      renderState({
+        ...lastState,
+        speakerMode: mode,
+        ...(mode === "everyone_with_names" ? { lastTranscript: transcriptBox.value } : {}),
+      });
+    }
     void saveConfigPatch();
   });
 }
@@ -625,7 +631,7 @@ function connectWs(): void {
     try {
       const msg = JSON.parse(String(ev.data)) as { type: string; data?: unknown; level?: number };
       if (msg.type === "rms" && typeof msg.level === "number") setRms(msg.level);
-      else if (msg.type === "state") renderState(msg.data as StateSnapshot);
+      else if (msg.type === "state") renderState(msg.data as StateBroadcast);
       else if (msg.type === "log") appendLog(msg.data as LogEntry);
     } catch {}
   };
@@ -637,21 +643,23 @@ function connectWs(): void {
 
 async function boot(): Promise<void> {
   try {
-    const [cfg, state, logs, setup] = await Promise.all([
+    const [cfg, state, logs, setup, devRes] = await Promise.all([
       api<OpenScribeConfig>("/api/v1/config"),
       api<StateSnapshot>("/api/v1/state"),
       api<{ logs: LogEntry[] }>("/api/v1/logs"),
       api<SetupStatus>("/api/v1/setup"),
+      api<{ devices: AudioDevice[] }>("/api/v1/devices").catch(() => ({ devices: [] })),
     ]);
     lastCommittedSeq = state.lastCommitted?.seq ?? 0;
     buffer.reset(state.lastTranscript || "");
+    cachedDevices = devRes.devices;
+    renderMicOptions(state.activeDeviceId || cfg.audio.deviceId || "default");
     renderTranscriptVisual();
     renderConfig(cfg);
     renderState(state);
     renderSetup(setup);
     logs.logs.forEach(appendLog);
     lastBootErr = "";
-    await loadDevices();
     connectWs();
   } catch (err) {
     const msg = `Connecting to daemon... (${err instanceof Error ? err.message : "offline"})`;

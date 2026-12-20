@@ -4,7 +4,7 @@ import type { OpenScribeController } from "../core/controller.ts";
 import { joinPath, writePrivateFile } from "../core/paths.ts";
 import { isCompiledBinary } from "../core/runtime.ts";
 import { SetupManager } from "../core/setup.ts";
-import type { HotkeyInputEvent, OpenScribeConfig } from "../core/types.ts";
+import type { HotkeyInputEvent, OpenScribeConfig, StateBroadcast, StateSnapshot } from "../core/types.ts";
 import uiHtml from "../ui/index.html";
 
 export interface RuntimeInfo {
@@ -16,8 +16,13 @@ export interface RuntimeInfo {
 
 interface WsClientData {
   uiFocused: boolean;
-  wantRms: boolean;
+  isUi: boolean;
 }
+
+const omitTranscript = (snap: StateSnapshot): StateBroadcast => {
+  const { lastTranscript: _, ...slim } = snap;
+  return slim;
+};
 
 const DISPATCH_ACTIONS: Record<string, HotkeyInputEvent["type"]> = {
   "ptt-start": "trigger_down",
@@ -114,16 +119,34 @@ export async function startApiServer(options: {
     controller.setUiWindowFocused(anyFocused);
   };
 
-  const unsubState = controller.subscribe((snapshot) =>
-    broadcast(JSON.stringify({ type: "state", data: snapshot })),
-  );
+  let lastUiTranscript = controller.getSnapshot().lastTranscript;
+  const unsubState = controller.subscribe((snapshot) => {
+    if (wsClients.size === 0) return;
+    let uiCount = 0;
+    for (const ws of wsClients) if (ws.data.isUi) uiCount++;
+    const sendFullToUi =
+      uiCount > 0 &&
+      snapshot.lastTranscript !== lastUiTranscript &&
+      (snapshot.speakerMode === "everyone_with_names" || snapshot.lastTranscript === "");
+
+    if (sendFullToUi) {
+      lastUiTranscript = snapshot.lastTranscript;
+      broadcast(JSON.stringify({ type: "state", data: snapshot }), (ws) => ws.data.isUi);
+      if (uiCount < wsClients.size) {
+        broadcast(JSON.stringify({ type: "state", data: omitTranscript(snapshot) }), (ws) => !ws.data.isUi);
+      }
+      return;
+    }
+    broadcast(JSON.stringify({ type: "state", data: omitTranscript(snapshot) }));
+  });
   const unsubRms = controller.subscribeRms((level) => {
     if (wsClients.size === 0) return;
-    broadcast(JSON.stringify({ type: "rms", level }), (ws) => ws.data.wantRms);
+    broadcast(JSON.stringify({ type: "rms", level }), (ws) => ws.data.isUi);
   });
-  const unsubLog = controller.subscribeLogs((entry) =>
-    broadcast(JSON.stringify({ type: "log", data: entry })),
-  );
+  const unsubLog = controller.subscribeLogs((entry) => {
+    if (wsClients.size === 0) return;
+    broadcast(JSON.stringify({ type: "log", data: entry }), (ws) => ws.data.isUi);
+  });
 
   const isAuthorized = (req: Request, url: URL): boolean => {
     const auth = req.headers.get("authorization");
@@ -156,8 +179,8 @@ export async function startApiServer(options: {
 
       if (url.pathname === "/ws") {
         if (!isAuthorized(req, url)) return new Response("Unauthorized", { status: 401 });
-        const wantRms = url.searchParams.get("role") !== "osd";
-        if (srv.upgrade(req, { data: { uiFocused: false, wantRms } })) return undefined;
+        const isUi = url.searchParams.get("role") !== "osd";
+        if (srv.upgrade(req, { data: { uiFocused: false, isUi } })) return undefined;
         return new Response("Upgrade failed", { status: 400 });
       }
 
@@ -232,7 +255,8 @@ export async function startApiServer(options: {
     websocket: {
       open(ws) {
         wsClients.add(ws);
-        ws.send(JSON.stringify({ type: "state", data: controller.getSnapshot() }));
+        const snap = controller.getSnapshot();
+        ws.send(JSON.stringify({ type: "state", data: ws.data.isUi ? snap : omitTranscript(snap) }));
       },
       message(ws, raw) {
         try {

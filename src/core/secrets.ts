@@ -41,10 +41,12 @@ export class SecretStore {
   }
 
   /** Resolution order: ELEVENLABS_API_KEY env -> OS keyring (libsecret) -> 0600 dotfile. */
-  async getApiKey(): Promise<{ key: string | null; source: SecretSource; keyringAvailable: boolean }> {
+  async getApiKey(checkKeyringWhenEnv = false): Promise<{ key: string | null; source: SecretSource; keyringAvailable: boolean }> {
     const envVal = this.env[ENV_VAR]?.trim();
     if (envVal) {
-      const keyringAvailable = await this.keyring.get(SERVICE_ID, SECRET_NAME).then(() => true, () => false);
+      const keyringAvailable = checkKeyringWhenEnv
+        ? await this.keyring.get(SERVICE_ID, SECRET_NAME).then(() => true, () => false)
+        : true;
       return { key: envVal, source: "env", keyringAvailable };
     }
 
@@ -61,7 +63,7 @@ export class SecretStore {
   }
 
   async getStatus(): Promise<SecretStatus> {
-    const { key, source, keyringAvailable } = await this.getApiKey();
+    const { key, source, keyringAvailable } = await this.getApiKey(true);
     return {
       configured: Boolean(key),
       source,

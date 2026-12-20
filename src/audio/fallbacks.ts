@@ -1,6 +1,5 @@
 import type { AudioBackendName, AudioDevice } from "../core/types.ts";
 import {
-  commandExists,
   runTextCommand,
   spawnRawPcmCapture,
   type AudioBackend,
@@ -14,7 +13,7 @@ export class PulseAudioBackend implements AudioBackend {
   readonly name = "pulseaudio" as const;
 
   async isAvailable(): Promise<boolean> {
-    if (!commandExists("pactl") || !commandExists("parecord")) return false;
+    if (!Bun.which("pactl") || !Bun.which("parecord")) return false;
     try {
       await runTextCommand(["pactl", "info"]);
       return true;
@@ -68,7 +67,7 @@ export class AlsaAudioBackend implements AudioBackend {
   readonly name = "alsa" as const;
 
   async isAvailable(): Promise<boolean> {
-    return commandExists("arecord");
+    return Bun.which("arecord") !== null;
   }
 
   async listDevices(): Promise<AudioDevice[]> {

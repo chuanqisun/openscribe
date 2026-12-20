@@ -132,10 +132,6 @@ export function spawnRawPcmCapture(args: string[], options: CaptureOptions): Aud
   };
 }
 
-export function commandExists(bin: string): boolean {
-  return Bun.which(bin) !== null;
-}
-
 export async function runTextCommand(cmd: string[]): Promise<string> {
   const res = await runCommand(cmd);
   if (!res.ok) throw new Error(`${cmd[0]} exited with ${res.code}: ${res.stderr}`);
