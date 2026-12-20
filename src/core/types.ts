@@ -196,6 +196,8 @@ export interface DictationOptions {
   noVerbatim: boolean;
 }
 
+export type QuickSettingsPatch = Partial<DictationOptions & { deviceId: string }>;
+
 export interface StateSnapshot extends DictationOptions {
   state: DictationState;
   mode: TriggerMode | null;

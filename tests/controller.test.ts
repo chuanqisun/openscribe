@@ -552,6 +552,7 @@ describe("OpenScribeController live segment flushing", () => {
       expect(controller.getSnapshot().speakerMode).toBe("everyone_with_names");
 
       await controller.updateDictationOptions({
+        deviceId: "alsa_input.usb-mic",
         language: "en",
         secondaryLanguage: "zh",
         multilangMode: true,
@@ -559,11 +560,16 @@ describe("OpenScribeController live segment flushing", () => {
         noVerbatim: true,
       });
       const updatedSnap = controller.getSnapshot();
+      expect(updatedSnap.activeDeviceId).toBe("alsa_input.usb-mic");
       expect(updatedSnap.language).toBe("en");
       expect(updatedSnap.secondaryLanguage).toBe("zh");
       expect(updatedSnap.multilangMode).toBe(true);
       expect(updatedSnap.commitStrategy).toBe("vad");
       expect(updatedSnap.noVerbatim).toBe(true);
+      await controller.updateDictationOptions({ deviceId: "   " });
+      expect(controller.getSnapshot().activeDeviceId).toBe("alsa_input.usb-mic");
+      await controller.updateConfig({ audio: { ...controller.getConfig().audio, deviceId: "  " } });
+      expect(controller.getSnapshot().activeDeviceId).toBe("default");
 
       controller.dispatch({ type: "handsfree_start" });
       await Bun.sleep(60);

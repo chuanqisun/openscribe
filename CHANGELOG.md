@@ -1,3 +1,7 @@
+## v1.2.0
+
+- Added: mic selector in tray menu
+
 ## v1.1.0
 
 - Added: secondary language preference

@@ -16,7 +16,7 @@ import { resolveAppVersion } from "./core/setup.ts";
 import {
   SUPPORTED_LANGUAGES,
   isActiveDictationState,
-  type DictationOptions,
+  type QuickSettingsPatch,
 } from "./core/types.ts";
 import { runCtl } from "./ctl.ts";
 import { IbusTextInjector } from "./input/ibus-injector.ts";
@@ -142,7 +142,28 @@ async function startTrayHelper(
     try { (trayProc.stdin as { write(data: string): void } | undefined)?.write(line + "\n"); } catch {}
   };
 
+  let devicesBusy = false;
+  let lastDevicesPayload = "";
+  const pushDevices = async () => {
+    if (devicesBusy || !trayProc || trayProc.exitCode !== null) return;
+    devicesBusy = true;
+    try {
+      const devices = await controller.listDevices();
+      const payload = JSON.stringify({
+        type: "devices",
+        devices: devices.map((d) => ({ id: d.id, label: d.label, isDefault: d.isDefault })),
+      });
+      if (payload !== lastDevicesPayload) {
+        lastDevicesPayload = payload;
+        writeTrayLine(payload);
+      }
+    } catch {} finally {
+      devicesBusy = false;
+    }
+  };
+
   writeTrayLine(JSON.stringify({ type: "init", languages: SUPPORTED_LANGUAGES }));
+  void pushDevices();
 
   let lastPayload = "";
   const pushTrayState = (snap: ReturnType<OpenScribeController["getSnapshot"]>) => {
@@ -157,6 +178,7 @@ async function startTrayHelper(
       paused: snap.paused,
       error: Boolean(snap.lastError),
       label,
+      deviceId: snap.activeDeviceId,
       speakerMode: snap.speakerMode,
       language: snap.language,
       secondaryLanguage: snap.secondaryLanguage,
@@ -171,12 +193,13 @@ async function startTrayHelper(
   const unsub = controller.subscribe(pushTrayState);
   pushTrayState(controller.getSnapshot());
 
-  type TrayMsg = { action?: string; activationToken?: string; patch?: Partial<DictationOptions> };
+  type TrayMsg = { action?: string; activationToken?: string; patch?: QuickSettingsPatch };
   const handlers: Record<string, (msg: TrayMsg) => void> = {
     "open-ui": (m) => actions.openUi(m.activationToken),
     "toggle-pause": () => controller.dispatch({ type: "toggle_pause" }),
     "handsfree-toggle": () => controller.dispatch({ type: "handsfree_toggle" }),
     "update-dictation": (m) => { if (m.patch) void controller.updateDictationOptions(m.patch); },
+    "refresh-devices": () => void pushDevices(),
     quit: () => actions.quit(),
   };
   readStreamLines(trayProc.stdout, (line) => {

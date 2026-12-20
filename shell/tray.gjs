@@ -129,9 +129,12 @@ const MENU_XML = `
 let currentIcon = "openscribe-idle";
 let currentLabel = "";
 let supportedLanguages = [{ code: "en", label: "English (en)" }];
+let audioDevices = [];
+let lastDeviceRefreshUs = 0;
 let menuState = {
   paused: false,
   handsFree: false,
+  deviceId: "default",
   speakerMode: "everyone",
   language: "en",
   secondaryLanguage: "",
@@ -158,6 +161,20 @@ function languageSummary() {
   return multilangMode ? `${base} · Multi` : base;
 }
 
+function micSummary() {
+  const id = menuState.deviceId || "default";
+  if (id === "default") return "Default";
+  const label = audioDevices.find((d) => d.id === id)?.label ?? id;
+  return label.length > 26 ? `${label.slice(0, 25)}…` : label;
+}
+
+function requestDeviceRefresh() {
+  const now = GLib.get_monotonic_time();
+  if (now - lastDeviceRefreshUs < 500_000) return;
+  lastDeviceRefreshUs = now;
+  emit({ action: "refresh-devices" });
+}
+
 const sepItem = (id) => ({ id, props: { type: V_SEP, visible: V_TRUE }, children: [] });
 
 const makeItem = (id, label, extraProps, onClick, children = [], enabled = true) => ({
@@ -176,14 +193,14 @@ const toggleItem = (id, label, isRadio, checked, onClick, enabled = true) =>
 const submenuItem = (id, label, children, enabled = true) =>
   makeItem(id, label, { "children-display": V_SUBMENU }, null, children, enabled);
 
-function buildLangChildren(baseId, emptyLabel, selected, excludeCode, onPick) {
-  const list = supportedLanguages.filter((l) => l.code !== excludeCode);
-  if (selected && selected !== excludeCode && !list.some((l) => l.code === selected)) {
-    list.push({ code: selected, label: selected });
+function buildRadioList(baseId, emptyValue, emptyLabel, entries, selected, onPick, missingLabel = (v) => v) {
+  const list = [...entries];
+  if (selected && selected !== emptyValue && !list.some(([v]) => v === selected)) {
+    list.push([selected, missingLabel(selected)]);
   }
   return [
-    toggleItem(baseId, emptyLabel, true, selected === "", () => onPick("")),
-    ...list.map((l, i) => toggleItem(baseId + 1 + i, l.label, true, selected === l.code, () => onPick(l.code))),
+    toggleItem(baseId, emptyLabel, true, !selected || selected === emptyValue, () => onPick(emptyValue)),
+    ...list.map(([v, label], i) => toggleItem(baseId + 1 + i, label, true, selected === v, () => onPick(v))),
   ];
 }
 
@@ -213,6 +230,11 @@ function rebuildMenuItems() {
       actionItem(2, s.handsFree ? "Stop Listening (Esc)" : "Start Hands-Free Listening", () => emit({ action: "handsfree-toggle" }), !s.paused),
       actionItem(3, s.paused ? "Resume Dictation" : "Pause Dictation", () => emit({ action: "toggle-pause" })),
       sepItem(4),
+      submenuItem(45, `Mic: ${micSummary()}`, buildRadioList(
+        300, "default", "System Default",
+        audioDevices.map((d) => [d.id, d.isDefault ? `${d.label} (Default)` : d.label]),
+        s.deviceId, (deviceId) => emitPatch({ deviceId }), (id) => `${id} (disconnected)`,
+      )),
       submenuItem(
         10,
         `Speakers: ${speakerLabel}`,
@@ -221,21 +243,17 @@ function rebuildMenuItems() {
         ),
       ),
       submenuItem(20, `Language: ${languageSummary()}`, [
-        submenuItem(
-          21,
-          `Primary: ${langLabel(s.language, "Auto-detect")}`,
-          buildLangChildren(100, "Auto-detect", s.language, null, (code) =>
-            emitPatch(code ? { language: code } : { language: "", secondaryLanguage: "" }),
-          ),
-        ),
-        submenuItem(
-          22,
-          `Secondary: ${hasPrimary ? langLabel(s.secondaryLanguage, "None") : "None (auto)"}`,
-          buildLangChildren(200, "None", s.secondaryLanguage, s.language, (code) =>
-            emitPatch({ secondaryLanguage: code }),
-          ),
-          hasPrimary,
-        ),
+        submenuItem(21, `Primary: ${langLabel(s.language, "Auto-detect")}`, buildRadioList(
+          100, "", "Auto-detect",
+          supportedLanguages.map((l) => [l.code, l.label]),
+          s.language, (code) => emitPatch(code ? { language: code } : { language: "", secondaryLanguage: "" }),
+        )),
+        submenuItem(22, `Secondary: ${hasPrimary ? langLabel(s.secondaryLanguage, "None") : "None (auto)"}`, buildRadioList(
+          200, "", "None",
+          supportedLanguages.filter((l) => l.code !== s.language).map((l) => [l.code, l.label]),
+          hasPrimary && s.secondaryLanguage !== s.language ? s.secondaryLanguage : "",
+          (code) => emitPatch({ secondaryLanguage: code }),
+        ), hasPrimary),
         sepItem(23),
         toggleItem(24, "Mid-sentence switching", false, s.multilangMode, () =>
           emitPatch({ multilangMode: !s.multilangMode }),
@@ -307,13 +325,22 @@ const menuImpl = {
     return ids.map((id) => [id, menuById.get(id)?.props]).filter(([, props]) => Boolean(props));
   },
   GetProperty(id, name) { return menuById.get(id)?.props[name] ?? V_EMPTY; },
-  Event(id, eventId) { if (eventId === "clicked") menuById.get(id)?.onClick?.(); },
+  Event(id, eventId) {
+    if (eventId === "clicked") menuById.get(id)?.onClick?.();
+    else if (eventId === "opened" && (id === 0 || id === 45)) requestDeviceRefresh();
+  },
   EventGroup(events) {
     for (const [id, eventId] of events) this.Event(id, eventId);
     return [];
   },
-  AboutToShow() { return false; },
-  AboutToShowGroup() { return [[], []]; },
+  AboutToShow(id) {
+    if (id === 0 || id === 45) requestDeviceRefresh();
+    return false;
+  },
+  AboutToShowGroup(ids) {
+    if (ids.includes(0) || ids.includes(45)) requestDeviceRefresh();
+    return [[], []];
+  },
 };
 
 const bus = Gio.DBus.session;
@@ -362,6 +389,11 @@ function handleDaemonMessage(raw) {
       notifyMenuChanged();
       return;
     }
+    if (msg.type === "devices" && Array.isArray(msg.devices)) {
+      audioDevices = msg.devices.filter((d) => d && typeof d.id === "string" && typeof d.label === "string");
+      notifyMenuChanged();
+      return;
+    }
     if (msg.type !== "state") return;
 
     const icon = msg.paused
@@ -392,6 +424,7 @@ function handleDaemonMessage(raw) {
     const nextState = {
       paused: Boolean(msg.paused),
       handsFree: msg.state === "handsfree_recording",
+      deviceId: typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : menuState.deviceId,
       speakerMode: msg.speakerMode || menuState.speakerMode,
       language: typeof msg.language === "string" ? msg.language : menuState.language,
       secondaryLanguage: typeof msg.secondaryLanguage === "string" ? msg.secondaryLanguage : menuState.secondaryLanguage,

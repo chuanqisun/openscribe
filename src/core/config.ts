@@ -100,9 +100,12 @@ export function mergeConfig(base: OpenScribeConfig, patch: Partial<OpenScribeCon
     mergedEl.handsFreeCommitStrategy = base.elevenlabs.handsFreeCommitStrategy;
   }
 
+  const mergedAudio = { ...base.audio, ...(patch.audio ?? {}) };
+  mergedAudio.deviceId = (mergedAudio.deviceId ?? "").trim() || "default";
+
   return {
     hotkey: { ...base.hotkey, ...(patch.hotkey ?? {}) },
-    audio: { ...base.audio, ...(patch.audio ?? {}) },
+    audio: mergedAudio,
     elevenlabs: mergedEl,
     input: { ...base.input, ...(patch.input ?? {}) },
     ui: { ...base.ui, ...(patch.ui ?? {}) },

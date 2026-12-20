@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.1.0",
   "type": "module",
-  "description": "Lightweight Linux Wayland speech-to-text dictation daemon powered by ElevenLabs Scribe v3 Live",
+  "description": "Speech to text for Linux",
   "scripts": {
     "dev": "bun src/daemon.ts --open-ui",
     "dev:watch": "bun --watch src/daemon.ts --open-ui",

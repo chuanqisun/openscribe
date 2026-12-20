@@ -78,6 +78,7 @@ const buffer = new TranscriptBuffer();
 let currentConfig: OpenScribeConfig | null = null;
 let lastState: StateSnapshot | null = null;
 let currentSetup: SetupStatus | null = null;
+let cachedDevices: AudioDevice[] | null = null;
 let currentSpeakerMode: SpeakerMode = "everyone";
 let currentCommitStrategy: CommitStrategy = "turn_prediction";
 let lastCommittedSeq = 0;
@@ -144,32 +145,30 @@ function renderCommitMode(strategy: CommitStrategy): void {
   setRadioGroup(commitModeBtns, "strategy", strategy);
 }
 
-function fillLangSelect(
+const LANG_ENTRIES: Array<[string, string]> = SUPPORTED_LANGUAGES.map((l) => [l.code, l.label]);
+
+function fillSelect(
   sel: HTMLSelectElement,
-  emptyLabel: string,
+  empty: [string, string],
+  entries: Array<[string, string]>,
   selected: string,
-  excludeCode = "",
-  prefix = "",
+  missing = (v: string) => v,
 ): void {
-  sel.replaceChildren(new Option(emptyLabel, ""));
-  for (const l of SUPPORTED_LANGUAGES) {
-    if (l.code !== excludeCode) sel.append(new Option(prefix + l.label, l.code));
-  }
-  if (selected && selected !== excludeCode && !SUPPORTED_LANGUAGES.some((l) => l.code === selected)) {
-    sel.append(new Option(prefix + selected, selected));
-  }
-  sel.value = selected !== excludeCode ? selected : "";
+  const target = selected || empty[0];
+  sel.replaceChildren(new Option(empty[1], empty[0]), ...entries.map(([v, l]) => new Option(l, v)));
+  if (target !== empty[0] && !entries.some(([v]) => v === target)) sel.append(new Option(missing(target), target));
+  sel.value = target;
 }
 
 function populateLanguageSelects(primary: string, secondary: string): void {
-  fillLangSelect(langSelect, "Auto-detect", primary);
+  fillSelect(langSelect, ["", "Auto-detect"], LANG_ENTRIES, primary);
   const hasPrimary = Boolean(primary);
-  fillLangSelect(
+  fillSelect(
     secondaryLangSelect,
-    hasPrimary ? "Secondary: None" : "Secondary: Auto",
-    hasPrimary ? secondary : "",
-    primary,
-    "+ ",
+    ["", hasPrimary ? "Secondary: None" : "Secondary: Auto"],
+    LANG_ENTRIES.filter(([c]) => c !== primary).map(([c, l]) => [c, `+ ${l}`]),
+    hasPrimary && secondary !== primary ? secondary : "",
+    (c) => `+ ${c}`,
   );
   secondaryLangSelect.disabled = !hasPrimary;
 }
@@ -324,6 +323,13 @@ function renderState(snap: StateSnapshot): void {
   const prevGrabbed = lastState?.inputd.grabbedNames.length;
   lastState = snap;
   syncDictationControls(snap);
+  if (snap.activeDeviceId && cachedDevices && micSelect.value !== snap.activeDeviceId) {
+    if (currentConfig) currentConfig.audio.deviceId = snap.activeDeviceId;
+    renderMicOptions(snap.activeDeviceId);
+    if (snap.activeDeviceId !== "default" && !cachedDevices.some((d) => d.id === snap.activeDeviceId)) {
+      void loadDevices().catch(() => {});
+    }
+  }
 
   const active = isActiveDictationState(snap.state);
   setClass(statusDot, snap.paused ? "dot paused" : DOT_CLASS[snap.state]);
@@ -423,13 +429,20 @@ function appendLog(entry: LogEntry): void {
   if (window.scrollY !== scrollY || window.scrollX !== scrollX) window.scrollTo(scrollX, scrollY);
 }
 
+function renderMicOptions(selectedId: string): void {
+  fillSelect(
+    micSelect,
+    ["default", "System Default"],
+    (cachedDevices ?? []).map((d) => [d.id, d.isDefault ? `${d.label} (Default)` : d.label]),
+    selectedId,
+    (id) => `${id} (disconnected)`,
+  );
+}
+
 async function loadDevices(): Promise<void> {
   const { devices } = await api<{ devices: AudioDevice[] }>("/api/v1/devices");
-  micSelect.replaceChildren(new Option("System Default", "default"));
-  for (const d of devices) {
-    micSelect.append(new Option(d.isDefault ? `${d.label} (Default)` : d.label, d.id));
-  }
-  micSelect.value = currentConfig?.audio.deviceId || "default";
+  cachedDevices = devices;
+  renderMicOptions(lastState?.activeDeviceId || currentConfig?.audio.deviceId || "default");
 }
 
 async function saveConfigPatch(): Promise<void> {
@@ -439,7 +452,7 @@ async function saveConfigPatch(): Promise<void> {
     await api<OpenScribeConfig>("/api/v1/config", {
       method: "PATCH",
       body: JSON.stringify({
-        audio: { deviceId: micSelect.value },
+        audio: { deviceId: micSelect.value || currentConfig?.audio.deviceId || "default" },
         elevenlabs: {
           modelId: modelInput.value.trim() || "scribe_v3_live",
           language: primaryLang,
@@ -549,7 +562,7 @@ handsfreeBtn.addEventListener("click", () => {
   void postAction(lastState?.state === "handsfree_recording" ? "stop" : "handsfree-start");
 });
 pauseBtn.addEventListener("click", () => { pauseBtn.blur(); void postAction("toggle-pause"); });
-refreshMicsBtn.addEventListener("click", () => void loadDevices());
+refreshMicsBtn.addEventListener("click", () => void loadDevices().catch(() => {}));
 inputSetupBtn.addEventListener("click", () =>
   void runSetupAction(inputSetupBtn, "input-access", Boolean(currentSetup?.inputAccess.installed)),
 );

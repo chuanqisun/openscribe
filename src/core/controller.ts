@@ -7,10 +7,10 @@ import type {
   AudioDevice,
   CommittedSegmentEvent,
   DictationMetrics,
-  DictationOptions,
   HotkeyInputEvent,
   LogEntry,
   OpenScribeConfig,
+  QuickSettingsPatch,
   SecretStatus,
   StateMachineEffect,
   StateSnapshot,
@@ -139,18 +139,23 @@ export class OpenScribeController {
     return this.getConfig();
   }
 
-  async updateDictationOptions(patch: Partial<DictationOptions>): Promise<OpenScribeConfig> {
-    const next = { ...this.config.elevenlabs };
-    if (isSpeakerMode(patch.speakerMode)) next.speakerMode = patch.speakerMode;
-    if (typeof patch.language === "string") next.language = patch.language.trim();
-    if (typeof patch.secondaryLanguage === "string") next.secondaryLanguage = patch.secondaryLanguage.trim();
-    if (typeof patch.multilangMode === "boolean") next.multilangMode = patch.multilangMode;
+  async updateDictationOptions(patch: QuickSettingsPatch): Promise<OpenScribeConfig> {
+    const nextEl = { ...this.config.elevenlabs };
+    if (isSpeakerMode(patch.speakerMode)) nextEl.speakerMode = patch.speakerMode;
+    if (typeof patch.language === "string") nextEl.language = patch.language.trim();
+    if (typeof patch.secondaryLanguage === "string") nextEl.secondaryLanguage = patch.secondaryLanguage.trim();
+    if (typeof patch.multilangMode === "boolean") nextEl.multilangMode = patch.multilangMode;
     if (isCommitStrategy(patch.commitStrategy)) {
-      next.pttCommitStrategy = patch.commitStrategy;
-      next.handsFreeCommitStrategy = patch.commitStrategy;
+      nextEl.pttCommitStrategy = patch.commitStrategy;
+      nextEl.handsFreeCommitStrategy = patch.commitStrategy;
     }
-    if (typeof patch.noVerbatim === "boolean") next.noVerbatim = patch.noVerbatim;
-    return this.updateConfig({ elevenlabs: next });
+    if (typeof patch.noVerbatim === "boolean") nextEl.noVerbatim = patch.noVerbatim;
+
+    const deviceId = typeof patch.deviceId === "string" ? patch.deviceId.trim() : "";
+    return this.updateConfig({
+      elevenlabs: nextEl,
+      ...(deviceId ? { audio: { ...this.config.audio, deviceId } } : {}),
+    });
   }
 
   async listDevices(): Promise<AudioDevice[]> {
