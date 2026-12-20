@@ -1,6 +1,8 @@
 ## v1.3.0
 
 - Changed: super+v to start any mode, hold v to push to talk
+- Added: auto install gnome overlay
+- Added: keyboard post-install login prompt
 
 ## v1.2.2
 
